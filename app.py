@@ -1,5 +1,7 @@
 import base64
 import hashlib
+import hmac
+import secrets
 import json
 import os
 import re
@@ -29,7 +31,10 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-USERS_FILE = "jiya_users_db.json"
+_app_users_file = os.path.join(APP_DIR, "jiya_users_db.json")
+_legacy_users_file = os.path.abspath("jiya_users_db.json")
+# Preserve an existing database from the previous working-directory-based setup.
+USERS_FILE = _app_users_file if os.path.exists(_app_users_file) else _legacy_users_file
 LIVE_URL = "https://jiya-kill-ai-hkrxsa5umbqt6s8fnxlbv6.streamlit.app/"
 OWNER_NAME = "ASHISH SINGH RATHORE"
 
@@ -61,12 +66,28 @@ def img_to_data_uri(path):
 
 
 def hash_pin(pin_str):
-    return hashlib.sha256(str(pin_str).strip().encode("utf-8")).hexdigest()
+    """New PIN hashes use PBKDF2; legacy SHA-256 hashes are upgraded on login."""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", str(pin_str).strip().encode("utf-8"), salt, 240_000)
+    return "pbkdf2$" + salt.hex() + "$" + digest.hex()
+
+
+def verify_pin(pin_str, stored_hash):
+    stored_hash = str(stored_hash or "")
+    if stored_hash.startswith("pbkdf2$"):
+        try:
+            _, salt_hex, digest_hex = stored_hash.split("$", 2)
+            actual = hashlib.pbkdf2_hmac("sha256", str(pin_str).strip().encode("utf-8"), bytes.fromhex(salt_hex), 240_000).hex()
+            return hmac.compare_digest(actual, digest_hex)
+        except (ValueError, TypeError):
+            return False
+    # Backward compatibility for accounts created by older app versions.
+    return hmac.compare_digest(hashlib.sha256(str(pin_str).strip().encode("utf-8")).hexdigest(), stored_hash)
 
 
 def load_users_db():
     admin_user = get_secret("ADMIN_USER", "Ashish")
-    admin_pin = get_secret("ADMIN_PIN", "1234")
+    admin_pin = get_secret("ADMIN_PIN", "")
     db = {}
     if os.path.exists(USERS_FILE):
         try:
@@ -74,7 +95,8 @@ def load_users_db():
                 db = json.load(f)
         except Exception:
             db = {}
-    if admin_user.lower() not in db:
+    # Never create a predictable default admin PIN. Provision admin only when configured.
+    if admin_pin and admin_user.lower() not in db:
         db[admin_user.lower()] = {
             "display_name": admin_user,
             "pin_hash": hash_pin(admin_pin),
@@ -218,9 +240,13 @@ if not st.session_state.current_user:
                     st.error("Kripya User ID aur PIN dono dalein.")
                 elif key not in db:
                     st.error("Yeh User ID nahi mili. 'Nayi ID Banayein' tab se apni ID banayein.")
-                elif db[key]["pin_hash"] != hash_pin(u_pin):
+                elif not verify_pin(u_pin, db[key].get("pin_hash", "")):
                     st.error("Galat PIN! Dobara check karein.")
                 else:
+                    # Upgrade legacy SHA-256 PIN hashes after a successful login.
+                    if not str(db[key].get("pin_hash", "")).startswith("pbkdf2$"):
+                        db[key]["pin_hash"] = hash_pin(u_pin)
+                        save_users_db(db)
                     st.session_state.current_user = key
                     st.rerun()
 
@@ -230,8 +256,8 @@ if not st.session_state.current_user:
             if st.button("✅ Create My Private ID", use_container_width=True):
                 key = new_name.strip().lower()
                 db = st.session_state.users_db
-                if len(key) < 2 or len(new_pin.strip()) < 4:
-                    st.error("Naam kam se kam 2 akshar aur PIN kam se kam 4 digit ka rakhein.")
+                if len(key) < 2 or not new_pin.strip().isdigit() or len(new_pin.strip()) < 6:
+                    st.error("Naam kam se kam 2 akshar aur PIN kam se kam 6 digits ka rakhein.")
                 elif key in db:
                     st.warning("Yeh ID pehle se bani hai. Login tab se kholein.")
                 else:
@@ -266,6 +292,20 @@ prefs = user_record["prefs"]
 prefs.setdefault("host_images", {})
 prefs.setdefault("boss_mode", False)
 prefs.setdefault("font_color", "#f8fafc")
+
+# Responsive layout refinements for narrow phone screens.
+st.markdown("""
+<style>
+@media (max-width: 700px) {
+  .block-container { padding: 0.75rem 0.65rem 1.5rem !important; }
+  [data-testid="stHorizontalBlock"] { gap: 0.55rem !important; }
+  [data-testid="stChatMessage"] { padding: 0.65rem !important; }
+  button, [data-testid="stDownloadButton"] button { min-height: 2.7rem; }
+  h1 { font-size: 1.55rem !important; }
+  h2 { font-size: 1.25rem !important; }
+}
+</style>
+""", unsafe_allow_html=True)
 
 if "chats" not in user_record:
     user_record["chats"] = {"JIYA": [], "KILL": []}
