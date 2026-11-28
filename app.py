@@ -402,6 +402,33 @@ st.markdown(
     div.stButton > button:hover {{
         background-color: {accent} !important;
         color: #ffffff !important;
+        transform: translateY(-1px);
+        box-shadow: 0 8px 20px rgba(0,0,0,0.22);
+    }}
+    div.stButton > button, div[data-testid="stSelectbox"] div[data-baseweb="select"] > div,
+    div[data-testid="stTextInput"] input, div[data-testid="stChatInput"] {{
+        transition: border-color 160ms ease, box-shadow 160ms ease, transform 160ms ease;
+    }}
+    div.stButton > button:focus-visible, div[data-testid="stTextInput"] input:focus,
+    div[data-testid="stChatInput"]:focus-within {{
+        outline: 2px solid {accent} !important;
+        outline-offset: 2px;
+        box-shadow: 0 0 0 3px rgba(255,255,255,0.08) !important;
+    }}
+    [data-testid="stChatMessage"] {{
+        backdrop-filter: blur(8px);
+        box-shadow: 0 6px 22px rgba(0,0,0,0.12);
+    }}
+    [data-testid="stSidebar"] {{
+        background: rgba(5, 10, 24, 0.72);
+        border-right: 1px solid {cfg["border"]};
+    }}
+    h1, h2, h3 {{ letter-spacing: -0.025em; }}
+    @media (max-width: 768px) {{
+        .block-container {{ padding: 0.75rem 0.65rem 1.5rem; }}
+        .hero-banner {{ padding: 0.9rem; gap: 0.75rem; border-radius: 16px; }}
+        .avatar-frame {{ width: 60px; height: 60px; }}
+        .studio-card {{ padding: 0.8rem; border-radius: 16px; }}
     }}
     </style>
     """,
