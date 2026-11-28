@@ -16,10 +16,14 @@ except ImportError:
     genai = None
     types = None
 
-LOGO_PATH = "logo.png" if os.path.exists("logo.png") else None
+APP_NAME = "JIYA & KILL AI"
+# Resolve assets relative to this Python file, not the terminal working directory.
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+_logo_candidate = os.path.join(APP_DIR, "logo.png")
+LOGO_PATH = _logo_candidate if os.path.isfile(_logo_candidate) else None
 
 st.set_page_config(
-    page_title="JIYA & KILL AI",
+    page_title=APP_NAME,
     page_icon=LOGO_PATH if LOGO_PATH else "💗",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -113,8 +117,8 @@ if logo_uri:
         f"""
         <link rel="icon" type="image/png" href="{logo_uri}">
         <link rel="apple-touch-icon" href="{logo_uri}">
-        <meta name="apple-mobile-web-app-title" content="JIYA & KILL AI">
-        <meta name="application-name" content="JIYA & KILL AI">
+        <meta name="apple-mobile-web-app-title" content="{APP_NAME}">
+        <meta name="application-name" content="{APP_NAME}">
         """,
         unsafe_allow_html=True,
     )
@@ -193,7 +197,7 @@ if not st.session_state.current_user:
         f"""
         <div class="login-hero">
             {logo_img_tag}
-            <h1>JIYA & KILL AI</h1>
+            <h1>{APP_NAME}</h1>
             <p>Private Personal AI Assistant · Har User Ki Alag ID & Secure Chat</p>
         </div>
         """,
@@ -454,12 +458,12 @@ with st.sidebar:
         st.markdown(
             f'<div style="display:flex;align-items:center;gap:10px;">'
             f'<img src="{logo_uri}" width="42" style="border-radius:10px;">'
-            f'<div><strong style="font-size:1.1rem;">JIYA & KILL AI</strong><br>'
+            f'<div><strong style="font-size:1.1rem;">{APP_NAME}</strong><br>'
             f'<span style="font-size:0.8rem;color:#cbd5e1;">User: {display_name}</span></div></div>',
             unsafe_allow_html=True,
         )
     else:
-        st.markdown(f"### 💗⚡ JIYA & KILL AI\n**User:** {display_name}")
+        st.markdown(f"### 💗⚡ {APP_NAME}\n**User:** {display_name}")
 
     st.divider()
     if st.button("🚪 Logout / Switch User ID", use_container_width=True):
