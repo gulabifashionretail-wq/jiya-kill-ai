@@ -27,6 +27,7 @@ st.set_page_config(
 
 USERS_FILE = "jiya_users_db.json"
 LIVE_URL = "https://jiya-kill-ai-hkrxsa5umbqt6s8fnxlbv6.streamlit.app/"
+OWNER_NAME = "ASHISH SINGH RATHORE"
 
 
 def get_secret(key_name, default=""):
@@ -258,6 +259,9 @@ user_record = db[user_key]
 display_name = user_record["display_name"]
 is_admin = bool(user_record.get("is_admin", False))
 prefs = user_record["prefs"]
+prefs.setdefault("host_images", {})
+prefs.setdefault("boss_mode", False)
+prefs.setdefault("font_color", "#f8fafc")
 
 if "chats" not in user_record:
     user_record["chats"] = {"JIYA": [], "KILL": []}
@@ -308,6 +312,7 @@ CHARACTERS = {
 
 cfg = CHARACTERS[char_mode]
 accent = prefs.get("accent_color", cfg["default_accent"])
+font_color = prefs.get("font_color", "#f8fafc")
 
 if not user_record["chats"].get(char_mode):
     user_record["chats"][char_mode] = [
@@ -325,15 +330,16 @@ st.markdown(
     <style>
     .stApp {{
         background: {cfg["bg"]};
-        color: #f8fafc;
+        color: {font_color} !important;
     }}
     .block-container {{
         max-width: 1360px;
         padding-top: 1rem;
         padding-bottom: 2rem;
     }}
-    label, p, span, div, h1, h2, h3, h4 {{
-        color: #f8fafc;
+    .stApp label, .stApp p, .stApp h1, .stApp h2, .stApp h3, .stApp h4,
+    .stApp [data-testid="stMarkdown"] p, .stApp [data-testid="stCaptionContainer"] {{
+        color: {font_color} !important;
     }}
     div[data-testid="stTextInput"] input,
     div[data-testid="stSelectbox"] div[data-baseweb="select"] > div {{
@@ -483,6 +489,7 @@ with st.sidebar:
         st.code(f"http://{local_ip}:8501", language="text")
 
     if is_admin:
+        prefs["boss_mode"] = st.toggle("👑 Boss Mode (Admin only)", value=bool(prefs.get("boss_mode", False)), help="ON hone par current logged-in user ko Boss kaha jayega.")
         with st.expander("🛡️ Admin Engine Controls (Hidden from Users)"):
             st.caption(f"Groq Key Status: {'Connected' if GROQ_API_KEY else 'Missing in Secrets'}")
             GROQ_MODEL = st.text_input("Groq Model", GROQ_MODEL)
@@ -500,7 +507,7 @@ def clean_for_speech(text):
 def ask_groq(prompt_text, history):
     if not GROQ_API_KEY:
         raise RuntimeError("Groq API key Secrets mein configured nahi hai.")
-    messages = [{"role": "system", "content": cfg["system_prompt"]}]
+    messages = [{"role": "system", "content": cfg["system_prompt"] + (f" Boss Mode is ON: address the current logged-in user as Boss; their login/display name is {display_name}. The app owner is {OWNER_NAME}, distinct from the current user. If asked who owns the app, answer {OWNER_NAME}." if prefs.get("boss_mode") else f" The app owner is {OWNER_NAME}, distinct from the current user. If asked who owns the app, answer {OWNER_NAME}.")}]
     for m in history[-8:]:
         messages.append(
             {"role": "user" if m["role"] == "user" else "assistant", "content": m["content"]}
@@ -532,7 +539,7 @@ def ask_gemini(prompt_text, history, audio_bytes=None, audio_mime="audio/wav"):
         (f"{display_name}: " if m["role"] == "user" else f"{char_mode}: ") + m["content"]
         for m in history[-6:]
     )
-    inst = f"{cfg['system_prompt']}\n\n" + (f"History:\n{prior}\n\n" if prior else "")
+    inst = f"{cfg['system_prompt']}\nApp owner: {OWNER_NAME}. Current logged-in user: {display_name}. " + (f"Boss Mode ON: address the current user as Boss.\n" if prefs.get("boss_mode") else "") + (f"History:\n{prior}\n\n" if prior else "")
     if audio_bytes is not None and types is not None:
         contents = [
             inst + "Listen carefully to the user's Hindi/English voice message and reply naturally:",
@@ -545,7 +552,7 @@ def ask_gemini(prompt_text, history, audio_bytes=None, audio_mime="audio/wav"):
 
 
 def ask_ollama(prompt_text, history):
-    context = [{"role": "system", "content": cfg["system_prompt"]}]
+    context = [{"role": "system", "content": cfg["system_prompt"] + f" App owner is {OWNER_NAME}; current logged-in user is {display_name}. " + ("Boss Mode ON: address current user as Boss." if prefs.get("boss_mode") else "")}]
     for m in history[-8:]:
         context.append(
             {"role": "user" if m["role"] == "user" else "assistant", "content": m["content"]}
@@ -562,6 +569,14 @@ def ask_ollama(prompt_text, history):
 
 def generate_ai_reply(user_text, audio_bytes=None, audio_mime="audio/wav"):
     history = user_record["chats"][char_mode][:-1]
+    q = (user_text or "").strip().lower()
+    owner_question = re.search(r"\b(owner| मालिक|मालिक|owner\s*name|app\s*owner|app\s*ka\s*owner)\b|मालिक कौन|owner kaun", q)
+    login_question = re.search(r"(mera|meri|my|current)\s+(login|user|account|naam|name)|login\s*(name|naam)|user\s*(name|naam)", q)
+    if audio_bytes is None and owner_question:
+        return f"Is app ke owner {OWNER_NAME} hain.", "Identity"
+    if audio_bytes is None and login_question:
+        return f"Is waqt login user {display_name} hai." + (" Boss." if prefs.get("boss_mode") else ""), "Identity"
+
     if audio_bytes is not None:
         try:
             return ask_gemini(user_text, history, audio_bytes, audio_mime), "Voice · Gemini"
@@ -591,6 +606,19 @@ chat_col, control_col = st.columns([2.25, 1.15], gap="large")
 with control_col:
     st.markdown('<div class="studio-card">', unsafe_allow_html=True)
     st.markdown("### 🎭 AI Partner (Switch = Fresh Chat)")
+    with st.expander("🖼️ Customize Host Photos"):
+        st.caption("Aapki photos sirf aapke login account ki settings mein save hongi.")
+        jiya_upload = st.file_uploader("JIYA ki photo", type=["png", "jpg", "jpeg", "webp"], key=f"jiya_photo_{user_key}")
+        kill_upload = st.file_uploader("KILL ki photo", type=["png", "jpg", "jpeg", "webp"], key=f"kill_photo_{user_key}")
+        if st.button("Save Host Photos", use_container_width=True):
+            for host, uploaded in (("JIYA", jiya_upload), ("KILL", kill_upload)):
+                if uploaded is not None:
+                    raw = uploaded.getvalue()
+                    mime = uploaded.type or "image/png"
+                    prefs["host_images"][host] = "data:" + mime + ";base64," + base64.b64encode(raw).decode("ascii")
+            save_users_db(db)
+            st.success("Host photos saved for this account.")
+            st.rerun()
 
     c1, c2 = st.columns(2)
     with c1:
@@ -638,6 +666,8 @@ with control_col:
                 st.rerun()
 
     st.divider()
+    st.markdown("### 🎨 Appearance")
+    prefs["font_color"] = st.color_picker("App font colour", value=prefs.get("font_color", "#f8fafc"), help="Text colour across the app")
     st.markdown("### 🎛️ Mic & Speaker Keys")
     k1, k2 = st.columns(2)
     with k1:
@@ -705,7 +735,8 @@ with control_col:
           if (n.includes('swara') || n.includes('neerja') || n.includes('heera') || n.includes('zira') || n.includes('female') || n.includes('हिन्दी')) s += 40;
           if (n.includes('madhur') || n.includes('prabhat') || n.includes('ravi') || n.includes('david') || n.includes('male')) s -= 30;
         }} else {{
-          if (n.includes('madhur') || n.includes('prabhat') || n.includes('hemant') || n.includes('ravi') || n.includes('david') || n.includes('mark') || n.includes('male')) s += 45;
+          if (n.includes('madhur') || n.includes('prabhat') || n.includes('hemant') || n.includes('ravi') || n.includes('male')) s += 55;
+          if (n.includes('hi-in') || n.includes('hindi')) s += 25;
           if (n.includes('swara') || n.includes('zira') || n.includes('female')) s -= 15;
         }}
         return s;
@@ -785,7 +816,7 @@ with control_col:
     st.markdown("</div>", unsafe_allow_html=True)
 
 with chat_col:
-    avatar_uri = img_to_data_uri(cfg["avatar_file"])
+    avatar_uri = prefs.get("host_images", {}).get(char_mode) or img_to_data_uri(cfg["avatar_file"])
     if avatar_uri:
         avatar_block = f'<img src="{avatar_uri}" class="avatar-frame">'
     else:
