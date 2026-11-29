@@ -1,1120 +1,742 @@
-import base64
+import asyncio
 import hashlib
 import hmac
 import json
 import os
-import re
+import random
 import secrets
-import socket
+import smtplib
 import time
-from datetime import datetime
-import requests
-import streamlit as st
-import streamlit.components.v1 as components
+from email.message import EmailMessage
+from typing import Dict, Optional
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
 
-try:
-    from google import genai
-except ImportError:
-    genai = None
+load_dotenv()
 
-LOGO_PATH = "logo.png" if os.path.exists("logo.png") else None
+app = FastAPI(title="JIYA & KILL AI — Signaling, Auth & Relay Server")
+DB_PATH = os.path.join(os.path.dirname(__file__), "platform_db.json")
 
-st.set_page_config(
-    page_title="JIYA & KILL AI — Pro",
-    page_icon=LOGO_PATH if LOGO_PATH else "💗",
-    layout="wide",
-    initial_sidebar_state="collapsed",
-)
-
-USERS_FILE = "jiya_users_db.json"
-CUSTOM_AVATAR_DIR = "custom_avatars"
-os.makedirs(CUSTOM_AVATAR_DIR, exist_ok=True)
+# In-memory active WebSocket registries & rate-limit trackers
+AGENT_SOCKETS: Dict[str, WebSocket] = {}
+CLIENT_SOCKETS: Dict[str, WebSocket] = {}
+PENDING_CONSENT: Dict[str, asyncio.Future] = {}
+ACTIVE_SESSIONS: Dict[str, dict] = {}
+LOGIN_ATTEMPTS: Dict[str, list] = {}
+RESET_CODES: Dict[str, dict] = {}
 
 
-def get_secret(key_name, default=""):
-    val = os.getenv(key_name, "")
-    if val:
-        return str(val).strip()
-    try:
-        if key_name in st.secrets:
-            return str(st.secrets[key_name]).strip()
-    except Exception:
-        pass
-    return default
+def load_db() -> dict:
+    if os.path.exists(DB_PATH):
+        try:
+            with open(DB_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"users": {}, "devices": {}, "sessions_log": []}
 
 
-def img_to_data_uri(path):
-    if not path or not os.path.exists(path):
-        return ""
-    try:
-        ext = os.path.splitext(path)[1].lower().lstrip(".") or "png"
-        if ext == "jpg":
-            ext = "jpeg"
-        with open(path, "rb") as f:
-            b64 = base64.b64encode(f.read()).decode("utf-8")
-        return f"data:image/{ext};base64,{b64}"
-    except Exception:
-        return ""
+def save_db(db: dict):
+    with open(DB_PATH, "w", encoding="utf-8") as f:
+        json.dump(db, f, indent=2, ensure_ascii=False)
 
 
-def hash_pin(pin_str, salt=None):
-    if salt is None:
-        salt = secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", str(pin_str).strip().encode("utf-8"), salt.encode("utf-8"), 120000)
+def hash_secret(secret_val: str, salt: Optional[str] = None) -> str:
+    salt = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", secret_val.strip().encode("utf-8"), salt.encode("utf-8"), 120000)
     return f"{salt}${dk.hex()}"
 
 
-def verify_pin(pin_str, stored_hash):
-    if not stored_hash:
+def verify_secret(secret_val: str, stored: str) -> bool:
+    if not stored or "$" not in stored:
         return False
-    if "$" in stored_hash:
-        salt, digest = stored_hash.split("$", 1)
-        check = hash_pin(pin_str, salt).split("$", 1)[1]
-        return hmac.compare_digest(check, digest)
-    legacy = hashlib.sha256(str(pin_str).strip().encode("utf-8")).hexdigest()
-    return hmac.compare_digest(legacy, stored_hash)
+    salt, digest = stored.split("$", 1)
+    check = hash_secret(secret_val, salt).split("$", 1)[1]
+    return hmac.compare_digest(check, digest)
 
 
-def load_users_db():
-    owner_user = get_secret("ADMIN_USER", "Ashish")
-    owner_pin = get_secret("ADMIN_PIN", "1234")
-    db = {}
-    if os.path.exists(USERS_FILE):
-        try:
-            with open(USERS_FILE, "r", encoding="utf-8") as f:
-                db = json.load(f)
-        except Exception:
-            db = {}
-
-    owner_key = owner_user.strip().lower()
-    if owner_key not in db:
-        db[owner_key] = {
-            "display_name": owner_user.strip(),
-            "pin_hash": hash_pin(owner_pin),
-            "role": "owner",
-            "permissions": {"pc_control": True, "file_ops": True, "boss_mode": True},
-            "prefs": {
-                "character": "JIYA",
-                "language_mode": "Hinglish",
-                "tts_lang": "hi-IN",
-                "voice_speed": 1.0,
-                "voice_volume": 1.0,
-                "speaker_on": True,
-                "custom_jiya_avatar": "",
-                "custom_kill_avatar": "",
-            },
-            "chats": {"JIYA": [], "KILL": []},
-        }
-    else:
-        db[owner_key]["role"] = "owner"
-        db[owner_key].setdefault("permissions", {"pc_control": True, "file_ops": True, "boss_mode": True})
-    return db
+def generate_personal_id(db: dict) -> str:
+    while True:
+        pid = f"JK-{random.randint(100, 999)}-{random.randint(100, 999)}"
+        if not any(u.get("personal_id") == pid for u in db["users"].values()):
+            return pid
 
 
-def save_users_db(db):
-    try:
-        with open(USERS_FILE, "w", encoding="utf-8") as f:
-            json.dump(db, f, indent=2, ensure_ascii=False)
-    except Exception:
-        pass
+def generate_device_id(db: dict) -> str:
+    while True:
+        did = f"{random.randint(100, 999)} {random.randint(100, 999)} {random.randint(100, 999)}"
+        if did not in db["devices"]:
+            return did
 
 
-def get_local_ip():
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
-        return "127.0.0.1"
+def check_rate_limit(identifier: str, limit: int = 5, window_sec: int = 300):
+    now = time.time()
+    attempts = [t for t in LOGIN_ATTEMPTS.get(identifier, []) if now - t < window_sec]
+    LOGIN_ATTEMPTS[identifier] = attempts
+    if len(attempts) >= limit:
+        raise HTTPException(status_code=429, detail="Bahut zyada failed attempts. 5 minute baad try karein.")
 
 
-def normalize_hindi_for_tts(text):
-    # Prevent letter-by-letter spelling of Hindi words, abbreviations & mixed Hinglish
-    t = re.sub(r"[*#`_~>|•]", " ", text)
-    t = re.sub(r"http\S+", " link ", t)
+def record_failure(identifier: str):
+    LOGIN_ATTEMPTS.setdefault(identifier, []).append(time.time())
 
-    # Expand common English abbreviations so Hindi TTS reads them smoothly instead of spelling letters
-    abbr_map = {
-        r"\bAI\b": "ए आई",
-        r"\bPC\b": "पी सी",
-        r"\bCPU\b": "सी पी यू",
-        r"\bRAM\b": "रैम",
-        r"\bAPI\b": "ए पी आई",
-        r"\bURL\b": "यू आर एल",
-        r"\bPIN\b": "पिन",
-        r"\bCDS\b": "सी डी एस",
-        r"\bUPSC\b": "यू पी एस सी",
-        r"\bPDF\b": "पी डी एफ",
-        r"\bWi-?Fi\b": "वाई फाई",
-        r"\bOK\b": "ओके",
-        r"\bDr\.": "डॉक्टर",
-        r"\bMr\.": "मिस्टर",
-        r"\bMs\.": "मिस",
+
+def send_reset_email(to_email: str, code: str):
+    host = os.getenv("SMTP_HOST", "")
+    port = int(os.getenv("SMTP_PORT", "587"))
+    user = os.getenv("SMTP_USER", "")
+    pwd = os.getenv("SMTP_PASS", "")
+    if not (host and user and pwd):
+        print(f"[DEV MODE] Password Reset Code for {to_email}: {code}")
+        return
+    msg = EmailMessage()
+    msg["Subject"] = "JIYA & KILL AI — Password Reset Verification Code"
+    msg["From"] = user
+    msg["To"] = to_email
+    msg.set_content(
+        f"Namaste,\n\nAapka JIYA & KILL AI password reset code hai: {code}\n"
+        f"Yeh code 10 minute tak valid hai. Agar aapne request nahi ki, toh is email ko ignore karein."
+    )
+    with smtplib.SMTP(host, port, timeout=15) as server:
+        server.starttls()
+        server.login(user, pwd)
+        server.send_message(msg)
+
+
+# ---------------- PYDANTIC SCHEMAS ----------------
+class RegisterReq(BaseModel):
+    name: str
+    email: str
+    password: str
+
+
+class LoginReq(BaseModel):
+    email: str
+    password: str
+
+
+class ForgotReq(BaseModel):
+    email: str
+
+
+class ResetConfirmReq(BaseModel):
+    email: str
+    code: str
+    new_password: str
+
+
+class DeviceRegisterReq(BaseModel):
+    owner_personal_id: str
+    device_name: str
+    os_info: str
+    existing_device_id: Optional[str] = None
+
+
+class UnattendedConfigReq(BaseModel):
+    session_token: str
+    device_id: str
+    enabled: bool
+    unattended_password: Optional[str] = None
+    allow_file_transfer: bool = True
+    allow_input: bool = True
+
+
+class ConnectRequest(BaseModel):
+    session_token: str
+    target_device_id: str
+    unattended_password: Optional[str] = None
+
+
+def get_user_by_token(db: dict, token: str) -> tuple[str, dict]:
+    for email, u in db["users"].items():
+        if token and token in u.get("active_tokens", []):
+            return email, u
+    raise HTTPException(status_code=401, detail="Invalid ya expired session. Dobara login karein.")
+
+
+# ---------------- AUTH ENDPOINTS ----------------
+@app.post("/api/auth/register")
+def register_user(req: RegisterReq):
+    db = load_db()
+    email = req.email.strip().lower()
+    if len(req.password.strip()) < 6:
+        raise HTTPException(status_code=400, detail="Password kam se kam 6 characters ka hona chahiye.")
+    if email in db["users"]:
+        raise HTTPException(status_code=400, detail="Yeh email pehle se registered hai.")
+
+    pid = generate_personal_id(db)
+    token = secrets.token_hex(24)
+    db["users"][email] = {
+        "name": req.name.strip(),
+        "email": email,
+        "personal_id": pid,
+        "password_hash": hash_secret(req.password),
+        "role": "customer",  # Every registered customer gets full Remote Desktop access
+        "active_tokens": [token],
+        "theme_prefs": {},
+        "chats": {"JIYA": [], "KILL": []},
     }
-    for pat, rep in abbr_map.items():
-        t = re.sub(pat, rep, t)
-
-    # Remove emojis and symbols that make TTS spell characters
-    t = re.sub(r"[^\w\s.,?!।\-:;()'\"/]", " ", t, flags=re.UNICODE)
-    # Normalize Devanagari danda and punctuation for natural breath pauses
-    t = t.replace("।", ". ")
-    t = re.sub(r"\s+", " ", t).strip()
-    return t
-
-
-def parse_pc_voice_command(text):
-    low = text.strip().lower()
-    # Hindi & Hinglish voice/text commands for PC Agent
-    if any(k in low for k in ["open notepad", "notepad kholo", "नोटपैड खोलो", "notepad open"]):
-        return {"action": "open_app", "target": "notepad", "label": "Open Notepad"}
-    if any(k in low for k in ["open calculator", "calc kholo", "calculator kholo", "कैलकुलेटर खोलो"]):
-        return {"action": "open_app", "target": "calc", "label": "Open Calculator"}
-    if any(k in low for k in ["open chrome", "chrome kholo", "क्रोम खोलो", "browser kholo"]):
-        return {"action": "open_app", "target": "chrome", "label": "Open Chrome"}
-    if any(k in low for k in ["open explorer", "file explorer kholo", "my computer kholo", "फाइल एक्सप्लोरर खोलो"]):
-        return {"action": "open_app", "target": "explorer", "label": "Open File Explorer"}
-    if any(k in low for k in ["take screenshot", "screen dekho", "screenshot lo", "स्क्रीनशॉट लो", "refresh screen"]):
-        return {"action": "screenshot", "label": "Capture Live Screen"}
-    if any(k in low for k in ["minimize all", "desktop dikhao", "sab minimize karo", "डेस्कटॉप दिखाओ"]):
-        return {"action": "hotkey", "keys": ["win", "d"], "label": "Show Desktop (Win+D)"}
-    if any(k in low for k in ["scroll down", "neeche scroll karo", "नीचे स्क्रॉल करो"]):
-        return {"action": "scroll", "amount": -500, "label": "Scroll Down"}
-    if any(k in low for k in ["scroll up", "upar scroll karo", "ऊपर स्क्रॉल करो"]):
-        return {"action": "scroll", "amount": 500, "label": "Scroll Up"}
-    if any(k in low for k in ["volume up", "awaz badhao", "आवाज़ बढ़ाओ"]):
-        return {"action": "press_key", "key": "volumeup", "label": "Volume Up"}
-    if any(k in low for k in ["volume down", "awaz kam karo", "आवाज़ कम करो"]):
-        return {"action": "press_key", "key": "volumedown", "label": "Volume Down"}
-    if any(k in low for k in ["mute pc", "awaz band karo", "म्यूट करो"]):
-        return {"action": "press_key", "key": "volumemute", "label": "Mute Audio"}
-
-    m_type = re.match(r"^(?:type|likho|लिखो)\s+(.+)$", text.strip(), flags=re.IGNORECASE)
-    if m_type:
-        return {"action": "type_text", "text": m_type.group(1), "label": f"Type: {m_type.group(1)[:30]}"}
-    return None
+    save_db(db)
+    return {
+        "session_token": token,
+        "personal_id": pid,
+        "name": req.name.strip(),
+        "email": email,
+        "role": "customer",
+    }
 
 
-def call_pc_agent(agent_url, agent_token, endpoint, payload=None):
-    url = f"{agent_url.rstrip('/')}/{endpoint.lstrip('/')}"
-    headers = {"X-Agent-Token": agent_token, "Content-Type": "application/json"}
-    r = requests.post(url, headers=headers, json=payload or {}, timeout=12)
-    r.raise_for_status()
-    return r.json()
+@app.post("/api/auth/login")
+def login_user(req: LoginReq):
+    email = req.email.strip().lower()
+    check_rate_limit(f"login:{email}")
+    db = load_db()
+    u = db["users"].get(email)
+    if not u or not verify_secret(req.password, u.get("password_hash", "")):
+        record_failure(f"login:{email}")
+        raise HTTPException(status_code=401, detail="Galat email ya password.")
+
+    token = secrets.token_hex(24)
+    u.setdefault("active_tokens", []).append(token)
+    u["active_tokens"] = u["active_tokens"][-5:]
+    save_db(db)
+    return {
+        "session_token": token,
+        "personal_id": u["personal_id"],
+        "name": u["name"],
+        "email": email,
+        "role": u.get("role", "customer"),
+    }
 
 
-logo_uri = img_to_data_uri(LOGO_PATH)
-if logo_uri:
-    st.markdown(
-        f"""
-        <link rel="icon" type="image/png" href="{logo_uri}">
-        <link rel="apple-touch-icon" href="{logo_uri}">
-        <meta name="apple-mobile-web-app-title" content="JIYA & KILL AI">
-        """,
-        unsafe_allow_html=True,
-    )
-
-defaults = {
-    "users_db": load_users_db(),
-    "current_user": None,
-    "session_token": "",
-    "boss_mode_active": False,
-    "last_msg_hash": "",
-    "last_msg_time": 0.0,
-    "draft_input": "",
-    "speak_text": "",
-    "speak_nonce": 0,
-    "agent_connected": False,
-    "agent_url": "http://127.0.0.1:8765",
-    "agent_token": "",
-    "agent_info": {},
-    "latest_screen_b64": "",
-    "pending_confirm_cmd": None,
-}
-for k, v in defaults.items():
-    if k not in st.session_state:
-        st.session_state[k] = v
+@app.post("/api/auth/logout")
+def logout_user(payload: dict):
+    db = load_db()
+    token = payload.get("session_token", "")
+    for u in db["users"].values():
+        if token in u.get("active_tokens", []):
+            u["active_tokens"].remove(token)
+    save_db(db)
+    return {"status": "logged_out"}
 
 
-# ---------------- AUTHENTICATION GATE ----------------
-if not st.session_state.current_user:
-    st.markdown(
-        """
-        <style>
-        .stApp {
-            background: radial-gradient(circle at top left, #2c0824 0%, #0a1126 55%, #050811 100%);
-            color: #ffffff;
-        }
-        .auth-card {
-            max-width: 470px;
-            margin: 1.5rem auto 1rem auto;
-            padding: 1.7rem;
-            border-radius: 24px;
-            background: rgba(255, 255, 255, 0.06);
-            border: 1px solid rgba(255, 255, 255, 0.16);
-            box-shadow: 0 20px 45px rgba(0, 0, 0, 0.45);
-            text-align: center;
-        }
-        div[data-testid="stTextInput"] input {
-            background-color: #101833 !important;
-            color: #ffffff !important;
-            border: 1px solid #ec4899 !important;
-            border-radius: 12px !important;
-        }
-        div[data-testid="stTextInput"] label { color: #f1f5f9 !important; font-weight: 600 !important; }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-    logo_html = (
-        f'<img src="{logo_uri}" width="76" style="border-radius:18px;box-shadow:0 6px 20px rgba(0,0,0,0.4);">'
-        if logo_uri
-        else '<div style="font-size:48px;">💗⚡</div>'
-    )
-    st.markdown(
-        f"""
-        <div class="auth-card">
-            {logo_html}
-            <h1 style="margin:0.4rem 0 0.2rem 0;font-size:1.85rem;color:#fff;">JIYA & KILL AI</h1>
-            <p style="color:#cbd5e1;margin:0;font-size:0.92rem;">Authenticated Personal AI & Secure Windows Control</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    _, mid, _ = st.columns([1, 1.3, 1])
-    with mid:
-        t_in, t_reg = st.tabs(["🔐 Secure Login", "✨ Create User Account"])
-        with t_in:
-            uid = st.text_input("User ID", placeholder="e.g. Ashish")
-            upin = st.text_input("Security PIN", type="password", placeholder="Enter PIN")
-            if st.button("🚀 Login", use_container_width=True, type="primary"):
-                key = uid.strip().lower()
-                db = st.session_state.users_db
-                if not key or not upin.strip():
-                    st.error("User ID aur PIN dono zaroori hain.")
-                elif key not in db:
-                    st.error("User ID nahi mili. Pehle account banayein.")
-                elif not verify_pin(upin, db[key]["pin_hash"]):
-                    st.error("Galat PIN! Dobara koshish karein.")
-                else:
-                    st.session_state.current_user = key
-                    st.session_state.session_token = secrets.token_hex(24)
-                    st.session_state.boss_mode_active = False
-                    st.rerun()
-
-        with t_reg:
-            n_uid = st.text_input("New User ID", placeholder="Choose a unique name")
-            n_pin = st.text_input("Set PIN (min 4 digits)", type="password", max_chars=12)
-            if st.button("✅ Register Account", use_container_width=True):
-                key = n_uid.strip().lower()
-                db = st.session_state.users_db
-                if len(key) < 2 or len(n_pin.strip()) < 4:
-                    st.error("User ID kam se kam 2 letters aur PIN 4+ digits ka rakhein.")
-                elif key in db:
-                    st.warning("Yeh User ID pehle se maujood hai.")
-                else:
-                    db[key] = {
-                        "display_name": n_uid.strip(),
-                        "pin_hash": hash_pin(n_pin),
-                        "role": "member",
-                        "permissions": {"pc_control": False, "file_ops": False, "boss_mode": False},
-                        "prefs": {
-                            "character": "JIYA",
-                            "language_mode": "Hinglish",
-                            "tts_lang": "hi-IN",
-                            "voice_speed": 1.0,
-                            "voice_volume": 1.0,
-                            "speaker_on": True,
-                            "custom_jiya_avatar": "",
-                            "custom_kill_avatar": "",
-                        },
-                        "chats": {"JIYA": [], "KILL": []},
-                    }
-                    save_users_db(db)
-                    st.session_state.current_user = key
-                    st.session_state.session_token = secrets.token_hex(24)
-                    st.rerun()
-    st.stop()
-
-
-# ---------------- AUTHENTICATED SESSION ----------------
-user_key = st.session_state.current_user
-db = st.session_state.users_db
-user_rec = db[user_key]
-display_name = user_rec["display_name"]
-is_owner = user_rec.get("role") == "owner"
-perms = user_rec.get("permissions", {"pc_control": False, "file_ops": False, "boss_mode": False})
-prefs = user_rec["prefs"]
-
-if not is_owner:
-    st.session_state.boss_mode_active = False
-
-char_mode = prefs.get("character", "JIYA")
-if char_mode not in ("JIYA", "KILL"):
-    char_mode = "JIYA"
-
-boss_tag = " [BOSS MODE VERIFIED]" if (is_owner and st.session_state.boss_mode_active) else ""
-
-CHAR_PROFILES = {
-    "JIYA": {
-        "title": "JIYA AI",
-        "subtitle": "Warm, Caring & Intelligent Female Assistant",
-        "default_avatar": "jiya.png",
-        "custom_key": "custom_jiya_avatar",
-        "emoji": "💗",
-        "accent": "#ec4899",
-        "bg": "linear-gradient(135deg, #250618 0%, #3f0d2b 52%, #180714 100%)",
-        "card_bg": "rgba(48, 12, 34, 0.88)",
-        "hero_bg": "linear-gradient(120deg, #9d174d, #db2777, #f472b6)",
-        "border": "rgba(244, 114, 182, 0.38)",
-        "welcome": f"Namaste {display_name}! Main JIYA hoon. Bol kar ya likh kar bataiye, aaj kya madad karun?",
-        "prompt": (
-            f"You are JIYA, a caring, polite, intelligent Indian female personal AI assistant speaking with {display_name}{boss_tag}. "
-            f"Preferred reply language: {prefs.get('language_mode', 'Hinglish')}. "
-            "Use natural, clear Hindi/Hinglish sentences with proper punctuation so text-to-speech reads every word smoothly."
-        ),
-    },
-    "KILL": {
-        "title": "KILL AI",
-        "subtitle": "Confident, Sharp & Tactical Male Assistant",
-        "default_avatar": "kill.png",
-        "custom_key": "custom_kill_avatar",
-        "emoji": "⚡",
-        "accent": "#0ea5e9",
-        "bg": "linear-gradient(135deg, #040d1f 0%, #0a1e44 55%, #051026 100%)",
-        "card_bg": "rgba(10, 27, 60, 0.88)",
-        "hero_bg": "linear-gradient(120deg, #0f172a, #1d4ed8, #0284c7)",
-        "border": "rgba(56, 189, 248, 0.40)",
-        "welcome": f"Hello {display_name}! Main KILL hoon, system ready hai. Batao kya kaam karna hai?",
-        "prompt": (
-            f"You are KILL, a confident, sharp, helpful Indian male personal AI assistant speaking with {display_name}{boss_tag}. "
-            f"Preferred reply language: {prefs.get('language_mode', 'Hinglish')}. "
-            "Use natural, clear Hindi/Hinglish sentences with proper punctuation so text-to-speech reads every word smoothly."
-        ),
-    },
-}
-
-cfg = CHAR_PROFILES[char_mode]
-accent = cfg["accent"]
-
-if "chats" not in user_rec:
-    user_rec["chats"] = {"JIYA": [], "KILL": []}
-if not user_rec["chats"].get(char_mode):
-    user_rec["chats"][char_mode] = [
-        {"role": "assistant", "content": cfg["welcome"], "time": datetime.now().strftime("%I:%M %p"), "engine": "Ready"}
-    ]
-
-# ---------------- STYLING ----------------
-st.markdown(
-    f"""
-    <style>
-    .stApp {{ background: {cfg["bg"]}; color: #f8fafc; }}
-    .block-container {{ max-width: 1380px; padding-top: 1rem; padding-bottom: 2rem; }}
-    label, p, span, div, h1, h2, h3, h4 {{ color: #f8fafc; }}
-    div[data-testid="stTextInput"] input,
-    div[data-testid="stTextArea"] textarea,
-    div[data-testid="stSelectbox"] div[data-baseweb="select"] > div {{
-        background-color: #0f172a !important;
-        color: #ffffff !important;
-        caret-color: #ffffff !important;
-        border: 1px solid {cfg["border"]} !important;
-        border-radius: 12px !important;
-    }}
-    .hero-box {{
-        display: flex; align-items: center; gap: 1.1rem;
-        padding: 1.1rem 1.4rem; border-radius: 22px;
-        background: {cfg["hero_bg"]};
-        border: 1px solid rgba(255,255,255,0.25);
-        box-shadow: 0 12px 32px rgba(0,0,0,0.35);
-        margin-bottom: 0.9rem;
-    }}
-    .avatar-pic {{
-        width: 80px; height: 80px; border-radius: 50%;
-        object-fit: cover; border: 3px solid #fff; flex-shrink: 0;
-    }}
-    .panel-card {{
-        background: {cfg["card_bg"]};
-        border: 1px solid {cfg["border"]};
-        border-radius: 18px;
-        padding: 1rem;
-        margin-bottom: 0.85rem;
-    }}
-    [data-testid="stChatMessage"] {{
-        background: {cfg["card_bg"]} !important;
-        border: 1px solid {cfg["border"]} !important;
-        border-radius: 16px !important;
-    }}
-    div.stButton > button {{
-        background-color: rgba(15, 23, 42, 0.9) !important;
-        color: #ffffff !important;
-        border: 1px solid {accent} !important;
-        border-radius: 12px !important;
-        font-weight: 600 !important;
-    }}
-    div.stButton > button:hover {{
-        background-color: {accent} !important;
-        color: #ffffff !important;
-    }}
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-# ---------------- AI BACKEND ----------------
-GROQ_API_KEY = get_secret("GROQ_API_KEY", "")
-GEMINI_API_KEY = get_secret("GEMINI_API_KEY", "")
-GROQ_MODEL = "openai/gpt-oss-120b"
-GEMINI_MODEL = "gemini-3.5-flash-lite"
-OLLAMA_URL = "http://localhost:11434"
-LOCAL_MODEL = "llama3.2:3b"
-
-
-def ask_groq(text, history):
-    if not GROQ_API_KEY:
-        raise RuntimeError("GROQ_API_KEY missing")
-    msgs = [{"role": "system", "content": cfg["prompt"]}]
-    for m in history[-8:]:
-        msgs.append({"role": "user" if m["role"] == "user" else "assistant", "content": m["content"]})
-    msgs.append({"role": "user", "content": text})
-    r = requests.post(
-        "https://api.groq.com/openai/v1/chat/completions",
-        headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-        json={"model": GROQ_MODEL, "messages": msgs, "temperature": 0.65, "max_tokens": 900},
-        timeout=30,
-    )
-    r.raise_for_status()
-    return r.json()["choices"][0]["message"]["content"]
-
-
-def ask_gemini(text, history):
-    if genai is None or not GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY missing")
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    prior = "\n".join(
-        (f"{display_name}: " if m["role"] == "user" else f"{char_mode}: ") + m["content"]
-        for m in history[-6:]
-    )
-    prompt_full = f"{cfg['prompt']}\n\n" + (f"History:\n{prior}\n\n" if prior else "") + f"{display_name}: {text}"
-    res = client.models.generate_content(model=GEMINI_MODEL, contents=prompt_full)
-    return res.text or "Kripya apna prashn dobara likhein."
-
-
-def ask_ollama(text, history):
-    ctx = [{"role": "system", "content": cfg["prompt"]}]
-    for m in history[-8:]:
-        ctx.append({"role": "user" if m["role"] == "user" else "assistant", "content": m["content"]})
-    ctx.append({"role": "user", "content": text})
-    r = requests.post(
-        f"{OLLAMA_URL.rstrip('/')}/api/chat",
-        json={"model": LOCAL_MODEL, "messages": ctx, "stream": False},
-        timeout=45,
-    )
-    r.raise_for_status()
-    return r.json()["message"]["content"]
-
-
-def get_ai_response(user_text, history):
-    errors = []
-    for name, fn in [("Groq", ask_groq), ("Gemini", ask_gemini), ("Ollama Local", ask_ollama)]:
+@app.post("/api/auth/forgot-password")
+def forgot_password(req: ForgotReq):
+    email = req.email.strip().lower()
+    db = load_db()
+    # Security: Do NOT reveal whether email exists
+    if email in db["users"]:
+        code = f"{random.randint(100000, 999999)}"
+        RESET_CODES[email] = {"code_hash": hash_secret(code), "expires": time.time() + 600}
         try:
-            return fn(user_text, history), f"{char_mode} · {name}"
+            send_reset_email(email, code)
         except Exception as e:
-            errors.append(f"{name}: {str(e)[:60]}")
-    return (
-        "Abhi koi AI provider connect nahi ho paaya. Kripya apna internet ya API Secrets check karein.\n\n"
-        f"**Details:** `{' | '.join(errors)}`",
-        "Offline / Error",
-    )
+            print("SMTP error:", e)
+    return {"message": "Agar yeh email registered hai, toh verification code bhej diya gaya hai."}
 
 
-def process_user_submission(raw_text):
-    clean_text = raw_text.strip()
-    if not clean_text:
-        return
+@app.post("/api/auth/reset-password")
+def reset_password(req: ResetConfirmReq):
+    email = req.email.strip().lower()
+    check_rate_limit(f"reset:{email}")
+    rec = RESET_CODES.get(email)
+    if not rec or time.time() > rec["expires"] or not verify_secret(req.code, rec["code_hash"]):
+        record_failure(f"reset:{email}")
+        raise HTTPException(status_code=400, detail="Invalid ya expired verification code.")
+    if len(req.new_password.strip()) < 6:
+        raise HTTPException(status_code=400, detail="Naya password kam se kam 6 characters ka rakhein.")
 
-    # Prevent duplicate message submission within 3 seconds
-    msg_hash = hashlib.md5(f"{user_key}:{char_mode}:{clean_text}".encode("utf-8")).hexdigest()
-    now_ts = time.time()
-    if msg_hash == st.session_state.last_msg_hash and (now_ts - st.session_state.last_msg_time) < 3.0:
-        return
-    st.session_state.last_msg_hash = msg_hash
-    st.session_state.last_msg_time = now_ts
+    db = load_db()
+    if email not in db["users"]:
+        raise HTTPException(status_code=400, detail="Invalid request.")
+    db["users"][email]["password_hash"] = hash_secret(req.new_password)
+    db["users"][email]["active_tokens"] = []  # Invalidate all old sessions
+    del RESET_CODES[email]
+    save_db(db)
+    return {"message": "Password safaltapoorvak badal diya gaya hai. Kripya naye password se login karein."}
 
-    chat_list = user_rec["chats"][char_mode]
-    chat_list.append({"role": "user", "content": clean_text, "time": datetime.now().strftime("%I:%M %p")})
 
-    # Check if this is a PC Control voice/text command
-    pc_cmd = parse_pc_voice_command(clean_text)
-    if pc_cmd:
-        if not (is_owner and perms.get("pc_control", False)):
-            ans = "🔒 PC Control sirf authenticated Owner ke liye allowed hai. Pehle Boss Mode / Owner ID se login karein."
-            eng = "Security Guard"
-        elif not st.session_state.agent_connected:
-            ans = (
-                f"🖥️ Command samajh aa gayi (**{pc_cmd['label']}**), lekin Windows PC Agent abhi connected nahi hai. "
-                "Neeche **🖥️ PC Control** tab mein jaakar PC Agent connect karein."
+# ---------------- DEVICE & REMOTE SESSION ENDPOINTS ----------------
+@app.post("/api/devices/register")
+def register_agent_device(req: DeviceRegisterReq):
+    db = load_db()
+    owner_exists = any(u.get("personal_id") == req.owner_personal_id.strip() for u in db["users"].values())
+    if not owner_exists:
+        raise HTTPException(status_code=404, detail="Personal ID nahi mili. Pehle JIYA & KILL AI web app par register karein.")
+
+    clean_existing = " ".join(req.existing_device_id.split()) if req.existing_device_id else ""
+    if clean_existing and clean_existing in db["devices"]:
+        dev = db["devices"][clean_existing]
+        dev["owner_personal_id"] = req.owner_personal_id.strip()
+        dev["device_name"] = req.device_name
+        dev["os_info"] = req.os_info
+        save_db(db)
+        return {"device_id": clean_existing, "agent_secret": dev["agent_secret"]}
+
+    did = generate_device_id(db)
+    agent_secret = secrets.token_hex(24)
+    db["devices"][did] = {
+        "device_id": did,
+        "owner_personal_id": req.owner_personal_id.strip(),
+        "device_name": req.device_name,
+        "os_info": req.os_info,
+        "agent_secret": agent_secret,
+        "unattended_enabled": False,
+        "unattended_hash": "",
+        "permissions": {"allow_file_transfer": True, "allow_input": True},
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    save_db(db)
+    return {"device_id": did, "agent_secret": agent_secret}
+
+
+@app.get("/api/dashboard")
+def get_dashboard(session_token: str):
+    db = load_db()
+    _, u = get_user_by_token(db, session_token)
+    pid = u["personal_id"]
+    my_devices = []
+    for did, d in db["devices"].items():
+        if d.get("owner_personal_id") == pid:
+Use code with caution.
+my_devices.append({
+"device_id": did,
+"device_name": d["device_name"],
+"os_info": d["os_info"],
+"online": did in AGENT_SOCKETS,
+"unattended_enabled": d.get("unattended_enabled", False),
+"permissions": d.get("permissions", {}),
+})
+my_logs = [
+log for log in db.get("sessions_log", [])
+if log.get("requester_pid") == pid or log.get("target_owner_pid") == pid
+][-25:]
+return {"user": {"name": u["name"], "personal_id": pid, "email": u["email"]}, "devices": my_devices, "history": my_logs}
+@app.post("/api/devices/unattended")
+def configure_unattended(req: UnattendedConfigReq):
+db = load_db()
+_, u = get_user_by_token(db, req.session_token)
+did = " ".join(req.device_id.split())
+dev = db["devices"].get(did)
+if not dev or dev.get("owner_personal_id") != u["personal_id"]:
+raise HTTPException(status_code=403, detail="Sirf device owner hi unattended settings badal sakta hai.")
+dev["unattended_enabled"] = req.enabled
+dev["permissions"] = {"allow_file_transfer": req.allow_file_transfer, "allow_input": req.allow_input}
+if req.enabled and req.unattended_password:
+if len(req.unattended_password.strip()) < 6:
+raise HTTPException(status_code=400, detail="Unattended password kam se kam 6 characters ka rakhein.")
+dev["unattended_hash"] = hash_secret(req.unattended_password)
+elif not req.enabled:
+dev["unattended_hash"] = ""
+save_db(db)
+return {"message": f"Device {did} unattended access {'enabled' if req.enabled else 'disabled'}."}
+@app.post("/api/session/request")
+async def request_remote_session(req: ConnectRequest):
+db = load_db()
+_, requester = get_user_by_token(db, req.session_token)
+did = " ".join(req.target_device_id.split())
+check_rate_limit(f"connect:{requester['personal_id']}:{did}", limit=8, window_sec=180)
+dev = db["devices"].get(did)
+if not dev:
+raise HTTPException(status_code=404, detail="Target Device ID galat hai ya registered nahi hai.")
+agent_ws = AGENT_SOCKETS.get(did)
+if not agent_ws:
+raise HTTPException(status_code=503, detail="Target PC Agent abhi offline hai.")
+authorized = False
+auth_mode = "attended_consent"
+# Option A: Unattended password check
+if req.unattended_password:
+if dev.get("unattended_enabled") and verify_secret(req.unattended_password, dev.get("unattended_hash", "")):
+authorized = True
+auth_mode = "unattended"
+else:
+record_failure(f"connect:{requester['personal_id']}:{did}")
+raise HTTPException(status_code=401, detail="Unattended access password galat hai ya disabled hai.")
+# Option B: Interactive Target PC Approval Popup (AnyDesk style)
+if not authorized:
+req_id = secrets.token_hex(12)
+loop = asyncio.get_running_loop()
+fut = loop.create_future()
+PENDING_CONSENT[req_id] = fut
+await agent_ws.send_json({
+"type": "connection_request",
+"request_id": req_id,
+"requester_name": requester["name"],
+"requester_pid": requester["personal_id"],
+})
+try:
+approved = await asyncio.wait_for(fut, timeout=35.0)
+except asyncio.TimeoutError:
+PENDING_CONSENT.pop(req_id, None)
+raise HTTPException(status_code=408, detail="Target PC user ne request accept nahi ki (Timeout).")
+if not approved:
+raise HTTPException(status_code=403, detail="Target PC user ne connection request reject kar di.")
+remote_session_id = secrets.token_hex(16)
+ACTIVE_SESSIONS[remote_session_id] = {
+"session_id": remote_session_id,
+"device_id": did,
+"requester_pid": requester["personal_id"],
+"permissions": dev.get("permissions", {"allow_file_transfer": True, "allow_input": True}),
+}
+db.setdefault("sessions_log", []).append({
+"session_id": remote_session_id,
+"device_id": did,
+"device_name": dev["device_name"],
+"requester_name": requester["name"],
+"requester_pid": requester["personal_id"],
+"target_owner_pid": dev["owner_personal_id"],
+"mode": auth_mode,
+"started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+})
+save_db(db)
+return {
+"remote_session_id": remote_session_id,
+"device_id": did,
+"device_name": dev["device_name"],
+"os_info": dev["os_info"],
+"permissions": dev.get("permissions", {}),
+}
+@app.post("/api/session/revoke")
+async def revoke_session(payload: dict):
+sid = payload.get("remote_session_id", "")
+sess = ACTIVE_SESSIONS.pop(sid, None)
+if sess:
+ws_c = CLIENT_SOCKETS.pop(sid, None)
+if ws_c:
+await ws_c.close()
+agent_ws = AGENT_SOCKETS.get(sess["device_id"])
+if agent_ws:
+await agent_ws.send_json({"type": "session_closed", "session_id": sid})
+return {"status": "revoked"}
+
+---------------- WEBSOCKET RELAY (PC <-> SERVER <-> CLIENT/MOBILE) ----------------
+
+@app.websocket("/ws/agent/{device_id}/{agent_secret}")
+async def agent_ws_endpoint(websocket: WebSocket, device_id: str, agent_secret: str):
+did = " ".join(device_id.split())
+db = load_db()
+dev = db["devices"].get(did)
+if not dev or not hmac.compare_digest(dev.get("agent_secret", ""), agent_secret):
+await websocket.close(code=4003)
+return
+await websocket.accept()
+AGENT_SOCKETS[did] = websocket
+try:
+while True:
+raw = await websocket.receive_text()
+msg = json.loads(raw)
+mtype = msg.get("type")
+if mtype == "consent_response":
+fut = PENDING_CONSENT.pop(msg.get("request_id", ""), None)
+if fut and not fut.done():
+fut.set_result(bool(msg.get("accepted")))
+elif mtype == "emergency_stop":
+for sid, sdata in list(ACTIVE_SESSIONS.items()):
+if sdata["device_id"] == did:
+ACTIVE_SESSIONS.pop(sid, None)
+cws = CLIENT_SOCKETS.pop(sid, None)
+if cws:
+await cws.send_json({"type": "emergency_stop"})
+await cws.close()
+else:
+sid = msg.get("session_id")
+cws = CLIENT_SOCKETS.get(sid)
+if cws:
+await cws.send_text(raw)
+except WebSocketDisconnect:
+pass
+finally:
+AGENT_SOCKETS.pop(did, None)
+@app.websocket("/ws/client/{remote_session_id}")
+async def client_ws_endpoint(websocket: WebSocket, remote_session_id: str):
+sess = ACTIVE_SESSIONS.get(remote_session_id)
+if not sess:
+await websocket.close(code=4001)
+return
+agent_ws = AGENT_SOCKETS.get(sess["device_id"])
+if not agent_ws:
+await websocket.close(code=4004)
+return
+await websocket.accept()
+CLIENT_SOCKETS[remote_session_id] = websocket
+await agent_ws.send_json({
+"type": "session_started",
+"session_id": remote_session_id,
+"permissions": sess["permissions"],
+})
+try:
+while True:
+raw = await websocket.receive_text()
+msg = json.loads(raw)
+msg["session_id"] = remote_session_id
+# Enforce device permissions at relay layer
+if msg.get("type") in ("mouse", "keyboard", "hotkey", "scroll", "clipboard_set", "open_app") and not sess["permissions"].get("allow_input", True):
+continue
+if msg.get("type") == "file_upload" and not sess["permissions"].get("allow_file_transfer", True):
+continue
+await agent_ws.send_text(json.dumps(msg))
+except WebSocketDisconnect:
+pass
+finally:
+CLIENT_SOCKETS.pop(remote_session_id, None)
+ACTIVE_SESSIONS.pop(remote_session_id, None)
+if sess["device_id"] in AGENT_SOCKETS:
+await AGENT_SOCKETS[sess["device_id"]].send_json({"type": "session_closed", "session_id": remote_session_id})
+
+---
+
+### 4. Windows Remote Agent (`agent/pc_agent.py`)
+
+Yeh file aapke Windows 10/11 PC par chalegi. Isme built-in Tkinter GUI hai jisse beginner bhi bina command-line confusion ke apna **Personal ID** daal kar **9-digit Device ID** generate kar sakta hai, incoming connection ko **Accept/Reject** kar sakta hai, aur **Emergency Stop** daba sakta hai.
+
+```python
+import asyncio
+import base64
+import io
+import json
+import os
+import platform
+import socket
+import subprocess
+import threading
+import tkinter as tk
+from tkinter import messagebox
+import mss
+import pyautogui
+import pyperclip
+import websockets
+from dotenv import load_dotenv
+from PIL import Image
+import requests
+
+load_dotenv()
+pyautogui.FAILSAFE = True
+
+CONFIG_FILE = os.path.join(os.path.dirname(__file__), "agent_identity.json")
+TRANSFER_DIR = os.path.join(os.path.expanduser("~"), "Downloads", "JIYA_Remote_Files")
+os.makedirs(TRANSFER_DIR, exist_ok=True)
+
+
+def load_agent_config() -> dict:
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {
+        "relay_http": os.getenv("RELAY_HTTP_URL", "http://127.0.0.1:8000"),
+        "relay_ws": os.getenv("RELAY_WS_URL", "ws://127.0.0.1:8000"),
+        "owner_personal_id": "",
+        "device_id": "",
+        "agent_secret": "",
+    }
+
+
+def save_agent_config(cfg: dict):
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+
+
+class WindowsRemoteAgent:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("JIYA & KILL AI — Windows Remote Agent")
+        self.root.geometry("460x390")
+        self.root.configure(bg="#0f172a")
+
+        self.cfg = load_agent_config()
+        self.ws = None
+        self.loop = None
+        self.active_sessions = set()
+        self.running = False
+        self.monitor_index = 1
+        self.quality = 55
+        self.scale = 0.65
+
+        self._build_ui()
+        if self.cfg.get("device_id") and self.cfg.get("agent_secret"):
+            self.start_background_worker()
+
+    def _build_ui(self):
+        tk.Label(self.root, text="🖥️ JIYA & KILL Windows Remote Agent", font=("Segoe UI", 14, "bold"), bg="#0f172a", fg="#f8fafc").pack(pady=(14, 4))
+        self.lbl_status = tk.Label(self.root, text="⚪ Status: Disconnected", font=("Segoe UI", 10), bg="#0f172a", fg="#94a3b8")
+        self.lbl_status.pack(pady=2)
+
+        card = tk.Frame(self.root, bg="#1e293b", padx=16, pady=12)
+        card.pack(fill="x", padx=20, pady=10)
+
+        tk.Label(card, text="Your Device ID (Share with authorized users):", bg="#1e293b", fg="#cbd5e1", font=("Segoe UI", 9)).pack(anchor="w")
+        self.var_did = tk.StringVar(value=self.cfg.get("device_id") or "Not Registered")
+        tk.Entry(card, textvariable=self.var_did, font=("Consolas", 16, "bold"), fg="#38bdf8", bg="#0f172a", bd=0, state="readonly").pack(fill="x", pady=(2, 10))
+
+        tk.Label(card, text="Owner Personal ID (from Web Dashboard):", bg="#1e293b", fg="#cbd5e1", font=("Segoe UI", 9)).pack(anchor="w")
+        self.ent_pid = tk.Entry(card, font=("Segoe UI", 11), bg="#0f172a", fg="#ffffff", insertbackground="#ffffff")
+        self.ent_pid.insert(0, self.cfg.get("owner_personal_id", ""))
+        self.ent_pid.pack(fill="x", pady=(2, 8))
+
+        tk.Label(card, text="Relay Server URL:", bg="#1e293b", fg="#cbd5e1", font=("Segoe UI", 9)).pack(anchor="w")
+        self.ent_url = tk.Entry(card, font=("Segoe UI", 10), bg="#0f172a", fg="#ffffff", insertbackground="#ffffff")
+        self.ent_url.insert(0, self.cfg.get("relay_http", "http://127.0.0.1:8000"))
+        self.ent_url.pack(fill="x", pady=(2, 8))
+
+        btn_frame = tk.Frame(self.root, bg="#0f172a")
+        btn_frame.pack(fill="x", padx=20, pady=6)
+
+        tk.Button(btn_frame, text="🔗 Register & Connect Agent", command=self.register_and_connect, bg="#ec4899", fg="white", font=("Segoe UI", 10, "bold"), relief="flat", padx=12, pady=7).pack(side="left", expand=True, fill="x", padx=(0, 5))
+        tk.Button(btn_frame, text="🛑 EMERGENCY STOP", command=self.trigger_emergency_stop, bg="#dc2626", fg="white", font=("Segoe UI", 10, "bold"), relief="flat", padx=12, pady=7).pack(side="right", expand=True, fill="x", padx=(5, 0))
+
+    def register_and_connect(self):
+        pid = self.ent_pid.get().strip()
+        http_url = self.ent_url.get().strip().rstrip("/")
+        if not pid:
+            messagebox.showerror("Missing Personal ID", "Apna Personal ID (e.g. JK-123-456) enter karein.")
+            return
+        ws_url = http_url.replace("https://", "wss://").replace("http://", "ws://")
+        try:
+            r = requests.post(
+                f"{http_url}/api/devices/register",
+                json={
+                    "owner_personal_id": pid,
+                    "device_name": socket.gethostname(),
+                    "os_info": f"{platform.system()} {platform.release()}",
+                    "existing_device_id": self.cfg.get("device_id", ""),
+                },
+                timeout=12,
             )
-            eng = "PC Agent Offline"
-        else:
+            r.raise_for_status()
+            data = r.json()
+            self.cfg.update({
+                "relay_http": http_url,
+                "relay_ws": ws_url,
+                "owner_personal_id": pid,
+                "device_id": data["device_id"],
+                "agent_secret": data["agent_secret"],
+            })
+            save_agent_config(self.cfg)
+            self.var_did.set(data["device_id"])
+            if not self.running:
+                self.start_background_worker()
+            messagebox.showinfo("Registered", f"PC Registered!\nDevice ID: {data['device_id']}")
+        except Exception as e:
+            messagebox.showerror("Registration Failed", str(e))
+
+    def trigger_emergency_stop(self):
+        self.active_sessions.clear()
+        if self.ws and self.loop:
+            asyncio.run_coroutine_threadsafe(self.ws.send(json.dumps({"type": "emergency_stop"})), self.loop)
+        self.lbl_status.config(text="🛑 EMERGENCY STOP: All sessions terminated!", fg="#f87171")
+
+    def start_background_worker(self):
+        self.running = True
+        threading.Thread(target=self._run_async_loop, daemon=True).start()
+
+    def _run_async_loop(self):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_until_complete(self._ws_lifecycle())
+
+    async def _ws_lifecycle(self):
+        while self.running:
+            did = self.cfg.get("device_id", "")
+            sec = self.cfg.get("agent_secret", "")
+            ws_base = self.cfg.get("relay_ws", "ws://127.0.0.1:8000")
+            uri = f"{ws_base}/ws/agent/{did.replace(' ', '%20')}/{sec}"
             try:
-                res = call_pc_agent(st.session_state.agent_url, st.session_state.agent_token, "/execute", pc_cmd)
-                if res.get("image_b64"):
-                    st.session_state.latest_screen_b64 = res["image_b64"]
-                ans = f"✅ PC Command Executed: **{pc_cmd['label']}** — {res.get('message', 'Done')}"
-                eng = "PC Agent · Verified"
-            except Exception as e:
-                ans = f"❌ PC Agent command fail hui: `{e}`"
-                eng = "PC Agent Error"
-    else:
-        with st.spinner(f"{char_mode} jawab taiyar kar raha hai..."):
-            ans, eng = get_ai_response(clean_text, chat_list[:-1])
-
-    chat_list.append({"role": "assistant", "content": ans, "time": datetime.now().strftime("%I:%M %p"), "engine": eng})
-    st.session_state.speak_text = ans
-    st.session_state.speak_nonce += 1
-    st.session_state.draft_input = ""
-    save_users_db(db)
-
-
-# ---------------- SIDEBAR ----------------
-with st.sidebar:
-    st.markdown(f"### 💗⚡ JIYA & KILL AI\n**User:** `{display_name}` ({'Owner' if is_owner else 'Member'})")
-    if is_owner:
-        if st.session_state.boss_mode_active:
-            st.success("👑 BOSS MODE: ACTIVE")
-            if st.button("Deactivate Boss Mode", use_container_width=True):
-                st.session_state.boss_mode_active = False
-                st.rerun()
-        else:
-            boss_pin_check = st.text_input("Verify Owner PIN for Boss Mode", type="password", key="boss_pin_box")
-            if st.button("👑 Unlock Boss Mode", use_container_width=True):
-                if verify_pin(boss_pin_check, user_rec["pin_hash"]):
-                    st.session_state.boss_mode_active = True
-                    st.rerun()
-                else:
-                    st.error("Invalid Owner PIN!")
-
-    st.divider()
-    if st.button("🚪 Logout", use_container_width=True):
-        st.session_state.current_user = None
-        st.session_state.boss_mode_active = False
-        st.rerun()
-
-    if st.button(f"🧹 Clear {char_mode} Chat", use_container_width=True):
-        user_rec["chats"][char_mode] = [
-            {"role": "assistant", "content": cfg["welcome"], "time": datetime.now().strftime("%I:%M %p"), "engine": "Fresh Chat"}
-        ]
-        st.session_state.speak_text = ""
-        save_users_db(db)
-        st.rerun()
-
-
-# ---------------- HEADER BANNER ----------------
-avatar_file = prefs.get(cfg["custom_key"]) or cfg["default_avatar"]
-avatar_uri = img_to_data_uri(avatar_file)
-avatar_tag = (
-    f'<img src="{avatar_uri}" class="avatar-pic">'
-    if avatar_uri
-    else f'<div style="width:80px;height:80px;border-radius:50%;background:rgba(255,255,255,0.2);display:flex;align-items:center;justify-content:center;font-size:36px;border:2px solid #fff;">{cfg["emoji"]}</div>'
-)
-boss_badge = " · 👑 BOSS MODE" if st.session_state.boss_mode_active else ""
-agent_badge = " · 🟢 PC Connected" if st.session_state.agent_connected else " · ⚪ PC Offline"
-
-st.markdown(
-    f"""
-    <div class="hero-box">
-        {avatar_tag}
-        <div>
-            <h2 style="margin:0;font-size:1.7rem;">{cfg["title"]}</h2>
-            <p style="margin:0.2rem 0 0.4rem 0;opacity:0.95;">{cfg["subtitle"]}</p>
-            <span style="background:rgba(0,0,0,0.3);padding:3px 10px;border-radius:999px;font-size:0.78rem;">
-                👤 {display_name}{boss_badge}{agent_badge}
-            </span>
-        </div>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-
-# ---------------- MAIN NAVIGATION TABS ----------------
-tab_chat, tab_pc, tab_settings = st.tabs(
-    ["💬 AI Chat & Voice-to-Text", "🖥️ AnyDesk-Like PC Control", "⚙️ Settings & Permissions"]
-)
-
-# ==============================================================================
-# TAB 1: CHAT + EDITABLE VOICE-TO-TEXT + HINDI TTS
-# ==============================================================================
-with tab_chat:
-    left_chat, right_voice = st.columns([2.25, 1.15], gap="large")
-
-    with right_voice:
-        st.markdown('<div class="panel-card">', unsafe_allow_html=True)
-        st.markdown("### 🎭 Switch AI Character")
-        c_j, c_k = st.columns(2)
-        with c_j:
-            if st.button("💗 JIYA (Girl)", use_container_width=True, type="primary" if char_mode == "JIYA" else "secondary"):
-                if char_mode != "JIYA":
-                    prefs["character"] = "JIYA"
-                    user_rec["chats"]["JIYA"] = [
-                        {"role": "assistant", "content": CHAR_PROFILES["JIYA"]["welcome"], "time": datetime.now().strftime("%I:%M %p"), "engine": "Fresh Chat"}
-                    ]
-                    st.session_state.speak_text = CHAR_PROFILES["JIYA"]["welcome"]
-                    st.session_state.speak_nonce += 1
-                    save_users_db(db)
-                    st.rerun()
-        with c_k:
-            if st.button("⚡ KILL (Boy)", use_container_width=True, type="primary" if char_mode == "KILL" else "secondary"):
-                if char_mode != "KILL":
-                    prefs["character"] = "KILL"
-                    user_rec["chats"]["KILL"] = [
-                        {"role": "assistant", "content": CHAR_PROFILES["KILL"]["welcome"], "time": datetime.now().strftime("%I:%M %p"), "engine": "Fresh Chat"}
-                    ]
-                    st.session_state.speak_text = CHAR_PROFILES["KILL"]["welcome"]
-                    st.session_state.speak_nonce += 1
-                    save_users_db(db)
-                    st.rerun()
-
-        st.divider()
-        st.markdown("### 🔊 AI Voice Output (TTS)")
-        spk_btn = "🔊 Speaker: ON" if prefs.get("speaker_on", True) else "🔇 Speaker: OFF"
-        if st.button(spk_btn, use_container_width=True):
-            prefs["speaker_on"] = not prefs.get("speaker_on", True)
-            save_users_db(db)
-            st.rerun()
-
-        prefs["tts_lang"] = st.selectbox(
-            "Speech Recognition & TTS Language",
-            ["hi-IN", "en-IN", "en-US"],
-            index=["hi-IN", "en-IN", "en-US"].index(prefs.get("tts_lang", "hi-IN")),
-        )
-        prefs["voice_speed"] = st.slider("Voice Speed", 0.75, 1.35, float(prefs.get("voice_speed", 1.0)), 0.05)
-        prefs["voice_volume"] = st.slider("Volume", 0.2, 1.0, float(prefs.get("voice_volume", 1.0)), 0.1)
-
-        tts_text = normalize_hindi_for_tts(st.session_state.speak_text) if prefs.get("speaker_on", True) else ""
-        sample_tts = normalize_hindi_for_tts(
-            "नमस्ते! मैं जिया हूँ। मेरी आवाज़ अब हर शब्द को बिल्कुल साफ और सही उच्चारण के साथ पढ़ेगी।"
-            if char_mode == "JIYA"
-            else "नमस्ते! मैं किल हूँ। सिस्टम तैयार है, बताइए क्या काम करना है?"
-        )
-
-        tts_widget = f"""
-        <div style="font-family:sans-serif;background:#0f172a;border:1px solid {accent};border-radius:12px;padding:9px;color:#fff;">
-          <select id="vSel" style="width:100%;padding:5px;border-radius:8px;background:#1e293b;color:#fff;border:1px solid #475569;margin-bottom:7px;"></select>
-          <div style="display:flex;gap:6px;">
-            <button id="bPlay" style="flex:1;padding:6px;border:none;border-radius:8px;background:{accent};color:#fff;font-weight:600;cursor:pointer;">▶ Test Voice</button>
-            <button id="bStop" style="padding:6px 10px;border:1px solid #64748b;border-radius:8px;background:transparent;color:#fff;cursor:pointer;">⏹ Stop</button>
-          </div>
-          <div id="vMsg" style="font-size:11px;color:#cbd5e1;margin-top:5px;"></div>
-        </div>
-        <script>
-          const synth = window.speechSynthesis;
-          const vSel = document.getElementById('vSel');
-          const vMsg = document.getElementById('vMsg');
-          const mode = {json.dumps(char_mode)};
-          const langPref = {json.dumps(prefs.get('tts_lang', 'hi-IN'))};
-          const rate = {float(prefs.get('voice_speed', 1.0))};
-          const vol = {float(prefs.get('voice_volume', 1.0))};
-          const textToSpeak = {json.dumps(tts_text)};
-          const nonce = {st.session_state.speak_nonce};
-          let pitchTune = mode === 'KILL' ? 0.85 : 1.06;
-
-          function initVoices() {{
-            const voices = synth.getVoices();
-            vSel.innerHTML = '';
-            if (!voices.length) return;
-            let best = 0, bestScore = -999;
-            voices.forEach((v, i) => {{
-              const opt = document.createElement('option');
-              opt.value = i;
-              opt.textContent = v.name + ' (' + v.lang + ')';
-              vSel.appendChild(opt);
-              const n = (v.name + ' ' + v.lang).toLowerCase();
-              let s = 0;
-              if (n.includes('hi-in') || n.includes('hindi') || n.includes('हिन्दी')) s += 60;
-              else if (n.includes('en-in') || n.includes('india')) s += 35;
-              if (n.includes('natural') || n.includes('online') || n.includes('google')) s += 25;
-              if (mode === 'JIYA') {{
-                if (n.includes('swara') || n.includes('neerja') || n.includes('heera') || n.includes('zira') || n.includes('female')) s += 40;
-              }} else {{
-                if (n.includes('madhur') || n.includes('prabhat') || n.includes('hemant') || n.includes('ravi') || n.includes('david') || n.includes('male')) s += 45;
-              }}
-              if (s > bestScore) {{ bestScore = s; best = i; }}
-            }});
-            vSel.selectedIndex = best;
-            const chosen = voices[best] ? voices[best].name.toLowerCase() : '';
-            if (mode === 'KILL' && !(chosen.includes('madhur') || chosen.includes('prabhat') || chosen.includes('ravi') || chosen.includes('david') || chosen.includes('male'))) {{
-              pitchTune = 0.75;
-            }}
-            vMsg.textContent = 'Voice: ' + (voices[best] ? voices[best].name : 'System');
-          }}
-
-          function speakChunks(fullText) {{
-            if (!fullText || !synth) return;
-            synth.cancel();
-            const chunks = fullText.match(/[^.?!]+[.?!]*/g) || [fullText];
-            const voices = synth.getVoices();
-            chunks.forEach((chunk) => {{
-              const clean = chunk.trim();
-              if (!clean) return;
-              const u = new SpeechSynthesisUtterance(clean);
-              if (voices[vSel.value]) {{
-                u.voice = voices[vSel.value];
-                u.lang = voices[vSel.value].lang || langPref;
-              }} else {{
-                u.lang = langPref;
-              }}
-              u.rate = rate;
-              u.volume = vol;
-              u.pitch = pitchTune;
-              synth.speak(u);
-            }});
-          }}
-
-          initVoices();
-          if (speechSynthesis.onvoiceschanged !== undefined) speechSynthesis.onvoiceschanged = initVoices;
-          document.getElementById('bPlay').onclick = () => speakChunks({json.dumps(sample_tts)});
-          document.getElementById('bStop').onclick = () => synth.cancel();
-
-          if (textToSpeak && window.lastNonce !== nonce) {{
-            window.lastNonce = nonce;
-            setTimeout(() => speakChunks(textToSpeak), 250);
-          }}
-        </script>
-        """
-        components.html(tts_widget, height=130)
-        st.markdown("</div>", unsafe_allow_html=True)
-
-    with left_chat:
-        for msg in user_rec["chats"][char_mode]:
-            av = cfg["emoji"] if msg["role"] == "assistant" else "👤"
-            with st.chat_message(msg["role"], avatar=av):
-                st.markdown(msg["content"])
-                meta = " · ".join(filter(None, [msg.get("time", ""), msg.get("engine", "")]))
-                if meta:
-                    st.caption(meta)
-
-        st.markdown('<div class="panel-card">', unsafe_allow_html=True)
-        st.markdown("#### 🎙️ Voice-to-Text (Bol Kar Likhein — Editable Before Sending)")
-
-        # Browser Web Speech Recognition -> Injects directly into Streamlit Text Area!
-        stt_lang = prefs.get("tts_lang", "hi-IN")
-        stt_html = f"""
-        <div style="font-family:sans-serif;display:flex;flex-wrap:wrap;align-items:center;gap:8px;background:#0f172a;padding:10px;border-radius:12px;border:1px solid {accent};color:#fff;">
-          <button id="btnStart" style="padding:7px 14px;border:none;border-radius:9px;background:#16a34a;color:#fff;font-weight:600;cursor:pointer;">🎙️ Start Recording</button>
-          <button id="btnStopRec" style="padding:7px 14px;border:none;border-radius:9px;background:#dc2626;color:#fff;font-weight:600;cursor:pointer;" disabled>⏹ Stop</button>
-          <button id="btnCancel" style="padding:7px 14px;border:1px solid #64748b;border-radius:9px;background:transparent;color:#fff;cursor:pointer;">✖ Cancel</button>
-          <span id="recStatus" style="font-size:12px;color:#cbd5e1;margin-left:4px;">Ready (Hindi / English / Hinglish)</span>
-        </div>
-        <script>
-          const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-          const btnStart = document.getElementById('btnStart');
-          const btnStop = document.getElementById('btnStopRec');
-          const btnCancel = document.getElementById('btnCancel');
-          const status = document.getElementById('recStatus');
-          let rec = null;
-          let finalTranscript = '';
-          let cancelled = false;
-
-          function pushToStreamlitBox(textVal) {{
-            const areas = window.parent.document.querySelectorAll('textarea');
-            for (const ta of areas) {{
-              if (ta.placeholder && ta.placeholder.includes('Yahan bol kar ya type karke')) {{
-                const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-                nativeSetter.call(ta, textVal);
-                ta.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                ta.focus();
-                break;
-              }}
-            }}
-          }}
-
-          if (!SpeechRec) {{
-            status.textContent = '⚠️ Speech Recognition is browser mein supported nahi hai (Chrome/Edge use karein).';
-            btnStart.disabled = true;
-          }} else {{
-            rec = new SpeechRec();
-            rec.lang = {json.dumps(stt_lang)};
-            rec.continuous = true;
-            rec.interimResults = true;
-
-            rec.onstart = () => {{
-              cancelled = false;
-              btnStart.disabled = true;
-              btnStop.disabled = false;
-              status.textContent = '🔴 Listening... Hindi ya English mein bolein';
-              status.style.color = '#f87171';
-            }};
-
-            rec.onresult = (event) => {{
-              if (cancelled) return;
-              let interim = '';
-              for (let i = event.resultIndex; i < event.results.length; ++i) {{
-                if (event.results[i].isFinal) {{
-                  finalTranscript += event.results[i][0].transcript + ' ';
-                }} else {{
-                  interim += event.results[i][0].transcript;
-                }}
-              }}
-              pushToStreamlitBox((finalTranscript + interim).trim());
-            }};
-
-            rec.onerror = (e) => {{
-              status.textContent = '⚠️ Mic Error: ' + e.error + ' (Mic permission allow karein)';
-              status.style.color = '#fbbf24';
-              btnStart.disabled = false;
-              btnStop.disabled = true;
-            }};
-
-            rec.onend = () => {{
-              btnStart.disabled = false;
-              btnStop.disabled = true;
-              if (!cancelled) {{
-                status.textContent = '✅ Text box mein likh diya gaya hai! Edit karke Send dabayein.';
-                status.style.color = '#4ade80';
-              }}
-            }};
-
-            btnStart.onclick = () => {{
-              finalTranscript = '';
-              try {{ rec.start(); }} catch(e) {{}}
-            }};
-            btnStop.onclick = () => {{
-              try {{ rec.stop(); }} catch(e) {{}}
-            }};
-            btnCancel.onclick = () => {{
-              cancelled = true;
-              finalTranscript = '';
-              try {{ rec.stop(); }} catch(e) {{}}
-              pushToStreamlitBox('');
-              status.textContent = '✖ Recording cancelled.';
-              status.style.color = '#94a3b8';
-            }};
-          }}
-        </script>
-        """
-        components.html(stt_html, height=62)
-
-        with st.form("editable_chat_form", clear_on_submit=True):
-            user_msg_box = st.text_area(
-                "Message Box (Edit text before sending)",
-                value=st.session_state.draft_input,
-                height=78,
-                placeholder="Yahan bol kar ya type karke apna message likhein (Hindi / Hinglish / English)...",
-                label_visibility="collapsed",
-            )
-            b_send, b_clear = st.columns([3, 1])
-            with b_send:
-                submitted = st.form_submit_button("📤 Send Message", use_container_width=True, type="primary")
-            with b_clear:
-                cleared = st.form_submit_button("Clear Box", use_container_width=True)
-
-            if cleared:
-                st.session_state.draft_input = ""
-                st.rerun()
-            if submitted and user_msg_box.strip():
-                process_user_submission(user_msg_box)
-                st.rerun()
-
-        st.markdown("</div>", unsafe_allow_html=True)
-
-
-# ==============================================================================
-# TAB 2: ANYDESK-LIKE AUTHENTICATED WINDOWS PC CONTROL
-# ==============================================================================
-with tab_pc:
-    st.markdown('<div class="panel-card">', unsafe_allow_html=True)
-    st.markdown("### 🖥️ Authenticated Windows PC Agent (AnyDesk-Style Remote Control)")
-
-    if not (is_owner and perms.get("pc_control", False)):
-        st.error("🔒 Access Denied: PC Control sirf verified Owner account ke liye enabled hai.")
-    else:
-        st.info(
-            "Security Policy: PC Agent tabhi kaam karega jab aap apne Windows PC par `pc_agent.py` chala kar "
-            "Owner Consent enable karenge aur neeche Token daal kar connect karenge."
-        )
-
-        col_a, col_b, col_c = st.columns([1.6, 1.6, 1])
-        with col_a:
-            st.session_state.agent_url = st.text_input(
-                "PC Agent URL", value=st.session_state.agent_url, placeholder="http://127.0.0.1:8765"
-            )
-        with col_b:
-            st.session_state.agent_token = st.text_input(
-                "Agent Security Token", value=st.session_state.agent_token, type="password"
-            )
-        with col_c:
-            st.write("")
-            st.write("")
-            if not st.session_state.agent_connected:
-                if st.button("🔌 Connect Agent", use_container_width=True, type="primary"):
+                async with websockets.connect(uri, max_size=15 * 1024 * 1024) as ws:
+                    self.ws = ws
+                    self.root.after(0, lambda: self.lbl_status.config(text="🟢 Online & Ready for Connections", fg="#4ade80"))
+                    stream_task = asyncio.create_task(self._screen_streamer())
                     try:
-                        info = call_pc_agent(st.session_state.agent_url, st.session_state.agent_token, "/status")
-                        st.session_state.agent_connected = True
-                        st.session_state.agent_info = info
-                        st.success("PC Agent Connected!")
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"Connection Failed: {e}")
-            else:
-                if st.button("🔌 Disconnect", use_container_width=True):
-                    st.session_state.agent_connected = False
-                    st.rerun()
+                        async for raw in ws:
+                            await self._handle_command(json.loads(raw))
+                    finally:
+                        stream_task.cancel()
+            except Exception:
+                self.ws = None
+                self.active_sessions.clear()
+                self.root.after(0, lambda: self.lbl_status.config(text="🟡 Reconnecting to Relay Server...", fg="#fbbf24"))
+                await asyncio.sleep(3)
 
-        if st.session_state.agent_connected:
-            info = st.session_state.agent_info
-            st.success(
-                f"🟢 Connected Device: **{info.get('hostname', 'Windows-PC')}** | "
-                f"OS: **{info.get('os', 'Windows 10')}** | Screen: **{info.get('screen_size', 'Unknown')}**"
-            )
-
-            # Emergency Stop Control Button
-            if st.button("🛑 EMERGENCY STOP CONTROL (Lock Agent Immediately)", use_container_width=True):
-                try:
-                    call_pc_agent(st.session_state.agent_url, st.session_state.agent_token, "/emergency_stop")
-                except Exception:
-                    pass
-                st.session_state.agent_connected = False
-                st.warning("🛑 Emergency Stop triggered! PC Agent locked.")
-                st.rerun()
-
-            scr_col, ctrl_col = st.columns([1.65, 1.15], gap="large")
-            with scr_col:
-                st.markdown("#### 📺 Live Screen View")
-                if st.button("🔄 Refresh Screen", use_container_width=True):
+    async def _screen_streamer(self):
+        with mss.mss() as sct:
+            while True:
+                if self.ws and self.active_sessions:
                     try:
-                        res = call_pc_agent(
-                            st.session_state.agent_url, st.session_state.agent_token, "/execute", {"action": "screenshot"}
-                        )
-                        st.session_state.latest_screen_b64 = res.get("image_b64", "")
-                    except Exception as e:
-                        st.error(f"Screen error: {e}")
+                        mons = sct.monitors
+                        idx = self.monitor_index if 1 <= self.monitor_index < len(mons) else 1
+                        mon = mons[idx]
+                        raw_img = sct.grab(mon)
+                        img = Image.frombytes("RGB", raw_img.size, raw_img.bgra, "raw", "BGRX")
+                        new_w = max(480, int(img.width * self.scale))
+                        new_h = max(270, int(img.height * self.scale))
+                        img = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+                        buf = io.BytesIO()
+                        img.save(buf, format="JPEG", quality=self.quality, optimize=True)
+                        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                        for sid in list(self.active_sessions):
+                            await self.ws.send(json.dumps({
+                                "type": "frame",
+                                "session_id": sid,
+                                "image_b64": b64,
+                                "screen_w": mon["width"],
+                                "screen_h": mon["height"],
+                                "monitors": len(mons) - 1,
+                                "ts": asyncio.get_event_loop().time(),
+                            }))
+                    except Exception:
+                        pass
+                await asyncio.sleep(0.14)  # ~7 FPS smooth relay stream
 
-                if st.session_state.latest_screen_b64:
-                    st.image(
-                        base64.b64decode(st.session_state.latest_screen_b64),
-                        caption="Live Windows Desktop Snapshot",
-                        use_container_width=True,
-                    )
-                else:
-                    st.caption("Click 'Refresh Screen' to view your desktop.")
+    async def _handle_command(self, msg: dict):
+        mtype = msg.get("type")
+        if mtype == "connection_request":
+            req_id = msg["request_id"]
+            rname = msg.get("requester_name", "User")
+            rpid = msg.get("requester_pid", "Unknown")
 
-            with ctrl_col:
-                st.markdown("#### 🖱️ Mouse, Keyboard & App Actions")
-                q_app1, q_app2 = st.columns(2)
-                with q_app1:
-                    if st.button("📝 Open Notepad", use_container_width=True):
-                        call_pc_agent(st.session_state.agent_url, st.session_state.agent_token, "/execute", {"action": "open_app", "target": "notepad"})
-                    if st.button("🌐 Open Chrome", use_container_width=True):
-                        call_pc_agent(st.session_state.agent_url, st.session_state.agent_token, "/execute", {"action": "open_app", "target": "chrome"})
-                with q_app2:
-                    if st.button("🧮 Calculator", use_container_width=True):
-                        call_pc_agent(st.session_state.agent_url, st.session_state.agent_token, "/execute", {"action": "open_app", "target": "calc"})
-                    if st.button("🖥️ Show Desktop", use_container_width=True):
-                        call_pc_agent(st.session_state.agent_url, st.session_state.agent_token, "/execute", {"action": "hotkey", "keys": ["win", "d"]})
-
-                st.markdown("**Mouse Click (X, Y Coordinates)**")
-                mx, my = st.columns(2)
-                with mx:
-                    click_x = st.number_input("X", min_value=0, max_value=3840, value=500, step=20)
-                with my:
-                    click_y = st.number_input("Y", min_value=0, max_value=2160, value=500, step=20)
-                if st.button("🖱️ Move & Left Click", use_container_width=True):
-                    call_pc_agent(
-                        st.session_state.agent_url, st.session_state.agent_token, "/execute", {"action": "click", "x": int(click_x), "y": int(click_y)}
-                    )
-                    st.success(f"Clicked at ({click_x}, {click_y})")
-
-                st.markdown("**Remote Keyboard Typing**")
-                remote_txt = st.text_input("Text to type on PC", key="remote_type_box")
-                if st.button("⌨️ Type on PC", use_container_width=True) and remote_txt:
-                    call_pc_agent(
-                        st.session_state.agent_url, st.session_state.agent_token, "/execute", {"action": "type_text", "text": remote_txt}
-                    )
-                    st.success("Typed on PC!")
-
-                st.markdown("**Sensitive Action (Requires Confirmation)**")
-                del_path = st.text_input("File path to delete (Authorized folder only)", placeholder="C:\\Users\\hp\\Desktop\\test.txt")
-                if st.button("🗑️ Request File Delete", use_container_width=True) and del_path.strip():
-                    st.session_state.pending_confirm_cmd = {"action": "delete_file", "path": del_path.strip()}
-
-                if st.session_state.pending_confirm_cmd:
-                    st.warning(f"⚠️ Confirm permanent delete: `{st.session_state.pending_confirm_cmd['path']}`?")
-                    cy, cn = st.columns(2)
-                    with cy:
-                        if st.button("✅ Yes, Confirm Delete", use_container_width=True):
-                            try:
-                                r = call_pc_agent(
-                                    st.session_state.agent_url, st.session_state.agent_token, "/execute", st.session_state.pending_confirm_cmd
-                                )
-                                st.success(r.get("message", "Deleted"))
-                            except Exception as e:
-                                st.error(f"Failed: {e}")
-                            st.session_state.pending_confirm_cmd = None
-                            st.rerun()
-                    with cn:
-                        if st.button("❌ Cancel", use_container_width=True):
-                            st.session_state.pending_confirm_cmd = None
-                            st.rerun()
-
-    st.markdown("</div>", unsafe_allow_html=True)
-
-
-# ==============================================================================
-# TAB 3: SETTINGS, AVATAR UPLOAD & USER PERMISSIONS
-# ==============================================================================
-with tab_settings:
-    st.markdown('<div class="panel-card">', unsafe_allow_html=True)
-    st.markdown("### ⚙️ Profile, Avatar & Security Settings")
-
-    prefs["language_mode"] = st.selectbox(
-        "AI Response Language Style",
-        ["Hinglish", "Hindi", "English"],
-        index=["Hinglish", "Hindi", "English"].index(prefs.get("language_mode", "Hinglish")),
-    )
-
-    if is_owner:
-        st.markdown("#### 🖼️ Change AI Host Avatars (Owner Only)")
-        up_j, up_k = st.columns(2)
-        with up_j:
-            f_jiya = st.file_uploader("Upload JIYA Avatar (PNG/JPG)", type=["png", "jpg", "jpeg"], key="up_jiya_file")
-            if f_jiya:
-                p = os.path.join(CUSTOM_AVATAR_DIR, "jiya_custom.png")
-                with open(p, "wb") as out:
-                    out.write(f_jiya.getvalue())
-                prefs["custom_jiya_avatar"] = p
-                save_users_db(db)
-                st.success("JIYA avatar updated!")
-        with up_k:
-            f_kill = st.file_uploader("Upload KILL Avatar (PNG/JPG)", type=["png", "jpg", "jpeg"], key="up_kill_file")
-            if f_kill:
-                p = os.path.join(CUSTOM_AVATAR_DIR, "kill_custom.png")
-                with open(p, "wb") as out:
-                    out.write(f_kill.getvalue())
-                prefs["custom_kill_avatar"] = p
-                save_users_db(db)
-                st.success("KILL avatar updated!")
-
-        st.divider()
-        st.markdown("#### 👥 Manage Authorized Users & Permissions")
-        for u_k, u_obj in db.items():
-            if u_obj.get("role") == "owner":
-                continue
-            c_u1, c_u2 = st.columns([2, 1])
-            with c_u1:
-                st.write(f"User: **{u_obj['display_name']}** (`{u_k}`)")
-            with c_u2:
-                allow_pc = st.checkbox(
-                    "Allow PC Control",
-                    value=bool(u_obj.get("permissions", {}).get("pc_control", False)),
-                    key=f"perm_{u_k}",
+            def ask_user():
+                ans = messagebox.askyesno(
+                    "Incoming Remote Connection",
+                    f"{rname} ({rpid}) aapke PC se connect karna chahte hain.\n\nKya aap permission dete hain?",
                 )
-                u_obj.setdefault("permissions", {})["pc_control"] = allow_pc
-
-    if st.button("💾 Save All Settings", use_container_width=True, type="primary"):
-        save_users_db(db)
-        st.success("Settings saved securely!")
-
-    st.markdown("</div>", unsafe_allow_html=True)
-
+                if self.ws and self.loop:
+                    asyncio.run_coroutine_threadsafe(
+                        self.ws.send(json.dumps({"type": "consent_response", "request_id": req_id, "accepted": ans})),
+                        self.loop,
+                    )
+self.root.after(0, ask_user)
+elif mtype == "session_started":
+sid = msg["session_id"]
+self.active_sessions.add(sid)
+self.root.after(0, lambda: self.lbl_status.config(text=f"🔵 Active Remote Session ({len(self.active_sessions)})", fg="#38bdf8"))
+elif mtype == "session_closed":
+self.active_sessions.discard(msg.get("session_id"))
+if not self.active_sessions:
+self.root.after(0, lambda: self.lbl_status.config(text="🟢 Online & Ready for Connections", fg="#4ade80"))
+elif mtype == "ping":
+if self.ws:
+await self.ws.send(json.dumps({"type": "pong", "session_id": msg.get("session_id"), "t0": msg.get("t0")}))
+elif mtype == "stream_settings":
+self.monitor_index = int(msg.get("monitor", 1))
+self.quality = max(25, min(90, int(msg.get("quality", 55))))
+self.scale = max(0.35, min(1.0, float(msg.get("scale", 0.65))))
+elif mtype == "mouse":
+sw, sh = pyautogui.size()
+x = int(float(msg["nx"]) * sw)
+y = int(float(msg["ny"]) * sh)
+action = msg.get("action", "click")
+if action == "move":
+pyautogui.moveTo(x, y)
+elif action == "click":
+pyautogui.click(x, y, button=msg.get("button", "left"))
+elif action == "double_click":
+pyautogui.doubleClick(x, y)
+elif mtype == "scroll":
+pyautogui.scroll(int(msg.get("amount", -400)))
+elif mtype == "keyboard":
+if msg.get("text"):
+pyautogui.write(msg["text"], interval=0.015)
+elif msg.get("key"):
+pyautogui.press(msg["key"])
