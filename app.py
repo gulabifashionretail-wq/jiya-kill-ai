@@ -1,10 +1,4 @@
-import ast
-import os
-
-os.makedirs("generated", exist_ok=True)
-os.makedirs("temp", exist_ok=True)
-
-app_code = '''import base64
+import base64
 import hashlib
 import hmac
 import json
@@ -20,10 +14,8 @@ import streamlit.components.v1 as components
 
 try:
     from google import genai
-    from google.genai import types
 except ImportError:
     genai = None
-    types = None
 
 LOGO_PATH = "logo.png" if os.path.exists("logo.png") else None
 
@@ -141,34 +133,34 @@ def get_local_ip():
 def normalize_hindi_for_tts(text):
     # Prevent letter-by-letter spelling of Hindi words, abbreviations & mixed Hinglish
     t = re.sub(r"[*#`_~>|•]", " ", text)
-    t = re.sub(r"http\\S+", " link ", t)
+    t = re.sub(r"http\S+", " link ", t)
 
     # Expand common English abbreviations so Hindi TTS reads them smoothly instead of spelling letters
     abbr_map = {
-        r"\\bAI\\b": "ए आई",
-        r"\\bPC\\b": "पी सी",
-        r"\\bCPU\\b": "सी पी यू",
-        r"\\bRAM\\b": "रैम",
-        r"\\bAPI\\b": "ए पी आई",
-        r"\\bURL\\b": "यू आर एल",
-        r"\\bPIN\\b": "पिन",
-        r"\\bCDS\\b": "सी डी एस",
-        r"\\bUPSC\\b": "यू पी एस सी",
-        r"\\bPDF\\b": "पी डी एफ",
-        r"\\bWi-?Fi\\b": "वाई फाई",
-        r"\\bOK\\b": "ओके",
-        r"\\bDr\\.": "डॉक्टर",
-        r"\\bMr\\.": "मिस्टर",
-        r"\\bMs\\.": "मिस",
+        r"\bAI\b": "ए आई",
+        r"\bPC\b": "पी सी",
+        r"\bCPU\b": "सी पी यू",
+        r"\bRAM\b": "रैम",
+        r"\bAPI\b": "ए पी आई",
+        r"\bURL\b": "यू आर एल",
+        r"\bPIN\b": "पिन",
+        r"\bCDS\b": "सी डी एस",
+        r"\bUPSC\b": "यू पी एस सी",
+        r"\bPDF\b": "पी डी एफ",
+        r"\bWi-?Fi\b": "वाई फाई",
+        r"\bOK\b": "ओके",
+        r"\bDr\.": "डॉक्टर",
+        r"\bMr\.": "मिस्टर",
+        r"\bMs\.": "मिस",
     }
     for pat, rep in abbr_map.items():
         t = re.sub(pat, rep, t)
 
     # Remove emojis and symbols that make TTS spell characters
-    t = re.sub(r"[^\\w\\s.,?!।\\-:;()'\\"/]", " ", t, flags=re.UNICODE)
+    t = re.sub(r"[^\w\s.,?!।\-:;()'\"/]", " ", t, flags=re.UNICODE)
     # Normalize Devanagari danda and punctuation for natural breath pauses
     t = t.replace("।", ". ")
-    t = re.sub(r"\\s+", " ", t).strip()
+    t = re.sub(r"\s+", " ", t).strip()
     return t
 
 
@@ -198,7 +190,7 @@ def parse_pc_voice_command(text):
     if any(k in low for k in ["mute pc", "awaz band karo", "म्यूट करो"]):
         return {"action": "press_key", "key": "volumemute", "label": "Mute Audio"}
 
-    m_type = re.match(r"^(?:type|likho|लिखो)\\s+(.+)$", text.strip(), flags=re.IGNORECASE)
+    m_type = re.match(r"^(?:type|likho|लिखो)\s+(.+)$", text.strip(), flags=re.IGNORECASE)
     if m_type:
         return {"action": "type_text", "text": m_type.group(1), "label": f"Type: {m_type.group(1)[:30]}"}
     return None
@@ -231,7 +223,6 @@ defaults = {
     "last_msg_hash": "",
     "last_msg_time": 0.0,
     "draft_input": "",
-    "last_audio_hash": "",
     "speak_text": "",
     "speak_nonce": 0,
     "agent_connected": False,
@@ -471,58 +462,13 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# ---------------- AI & VOICE-TO-TEXT BACKEND ----------------
+# ---------------- AI BACKEND ----------------
 GROQ_API_KEY = get_secret("GROQ_API_KEY", "")
 GEMINI_API_KEY = get_secret("GEMINI_API_KEY", "")
 GROQ_MODEL = "openai/gpt-oss-120b"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 OLLAMA_URL = "http://localhost:11434"
 LOCAL_MODEL = "llama3.2:3b"
-
-
-def transcribe_voice_audio(audio_bytes, mime_type="audio/wav"):
-    """Transcribe Hindi, English, and Hinglish speech accurately via Groq Whisper or Gemini."""
-    errors = []
-
-    # 1) Primary: Groq Whisper Large V3 Turbo (Automatic Hindi + English + Hinglish detection)
-    if GROQ_API_KEY:
-        try:
-            r = requests.post(
-                "https://api.groq.com/openai/v1/audio/transcriptions",
-                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-                files={"file": ("voice.wav", audio_bytes, mime_type)},
-                data={
-                    "model": "whisper-large-v3-turbo",
-                    "prompt": "Natural Indian conversation in Hindi, English, and Hinglish. Namaste JIYA, kya haal hai, open chrome, how are you.",
-                    "temperature": 0.0,
-                },
-                timeout=25,
-            )
-            r.raise_for_status()
-            txt = r.json().get("text", "").strip()
-            if txt:
-                return txt, None
-        except Exception as e:
-            errors.append(f"Groq Whisper: {str(e)[:60]}")
-
-    # 2) Fallback: Gemini Audio Transcription
-    if genai is not None and types is not None and GEMINI_API_KEY:
-        try:
-            client = genai.Client(api_key=GEMINI_API_KEY)
-            res = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=[
-                    types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
-                    "Transcribe this audio accurately in the exact spoken words (Hindi, English, or Hinglish). Return ONLY the transcribed text, no extra commentary.",
-                ],
-            )
-            txt = (res.text or "").strip()
-            if txt:
-                return txt, None
-        except Exception as e:
-            errors.append(f"Gemini STT: {str(e)[:60]}")
-
-    return "", " | ".join(errors) if errors else "GROQ_API_KEY ya GEMINI_API_KEY Secrets mein set karein."
 
 
 def ask_groq(text, history):
@@ -546,11 +492,11 @@ def ask_gemini(text, history):
     if genai is None or not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY missing")
     client = genai.Client(api_key=GEMINI_API_KEY)
-    prior = "\\n".join(
+    prior = "\n".join(
         (f"{display_name}: " if m["role"] == "user" else f"{char_mode}: ") + m["content"]
         for m in history[-6:]
     )
-    prompt_full = f"{cfg['prompt']}\\n\\n" + (f"History:\\n{prior}\\n\\n" if prior else "") + f"{display_name}: {text}"
+    prompt_full = f"{cfg['prompt']}\n\n" + (f"History:\n{prior}\n\n" if prior else "") + f"{display_name}: {text}"
     res = client.models.generate_content(model=GEMINI_MODEL, contents=prompt_full)
     return res.text or "Kripya apna prashn dobara likhein."
 
@@ -577,7 +523,7 @@ def get_ai_response(user_text, history):
         except Exception as e:
             errors.append(f"{name}: {str(e)[:60]}")
     return (
-        "Abhi koi AI provider connect nahi ho paaya. Kripya apna internet ya API Secrets check karein.\\n\\n"
+        "Abhi koi AI provider connect nahi ho paaya. Kripya apna internet ya API Secrets check karein.\n\n"
         f"**Details:** `{' | '.join(errors)}`",
         "Offline / Error",
     )
@@ -634,7 +580,7 @@ def process_user_submission(raw_text):
 
 # ---------------- SIDEBAR ----------------
 with st.sidebar:
-    st.markdown(f"### 💗⚡ JIYA & KILL AI\\n**User:** `{display_name}` ({'Owner' if is_owner else 'Member'})")
+    st.markdown(f"### 💗⚡ JIYA & KILL AI\n**User:** `{display_name}` ({'Owner' if is_owner else 'Member'})")
     if is_owner:
         if st.session_state.boss_mode_active:
             st.success("👑 BOSS MODE: ACTIVE")
@@ -698,7 +644,7 @@ tab_chat, tab_pc, tab_settings = st.tabs(
 )
 
 # ==============================================================================
-# TAB 1: CHAT + NATIVE VOICE-TO-TEXT (HINDI/ENGLISH/HINGLISH) + HINDI TTS
+# TAB 1: CHAT + EDITABLE VOICE-TO-TEXT + HINDI TTS
 # ==============================================================================
 with tab_chat:
     left_chat, right_voice = st.columns([2.25, 1.15], gap="large")
@@ -739,7 +685,7 @@ with tab_chat:
             st.rerun()
 
         prefs["tts_lang"] = st.selectbox(
-            "TTS Voice Accent",
+            "Speech Recognition & TTS Language",
             ["hi-IN", "en-IN", "en-US"],
             index=["hi-IN", "en-IN", "en-US"].index(prefs.get("tts_lang", "hi-IN")),
         )
@@ -850,35 +796,111 @@ with tab_chat:
                     st.caption(meta)
 
         st.markdown('<div class="panel-card">', unsafe_allow_html=True)
-        st.markdown("#### 🎙️ Voice-to-Text (Hindi / English / Hinglish — Editable Before Sending)")
+        st.markdown("#### 🎙️ Voice-to-Text (Bol Kar Likhein — Editable Before Sending)")
 
-        # Native Streamlit Mic Input (bypasses iframe mic blocks & supports Hindi/English/Hinglish)
-        audio_val = st.audio_input(
-            "Mic par click karke Hindi, English ya Hinglish mein bolein, phir Stop dabayein:",
-            key=f"voice_rec_{char_mode}",
-        )
-        if audio_val is not None:
-            raw_bytes = audio_val.getvalue()
-            audio_digest = hashlib.md5(raw_bytes).hexdigest()
-            if audio_digest != st.session_state.last_audio_hash:
-                st.session_state.last_audio_hash = audio_digest
-                with st.spinner("🎧 Aapki awaaz ko text mein badla ja raha hai..."):
-                    spoken_txt, stt_err = transcribe_voice_audio(
-                        raw_bytes, getattr(audio_val, "type", "audio/wav") or "audio/wav"
-                    )
-                if spoken_txt:
-                    existing = st.session_state.draft_input.strip()
-                    st.session_state.draft_input = f"{existing} {spoken_txt}".strip() if existing else spoken_txt
-                    st.success("✅ Text box mein likh diya gaya hai! Edit karke Send dabayein.")
-                    st.rerun()
-                else:
-                    st.error(f"⚠️ Voice transcribe nahi ho paayi: {stt_err}")
+        # Browser Web Speech Recognition -> Injects directly into Streamlit Text Area!
+        stt_lang = prefs.get("tts_lang", "hi-IN")
+        stt_html = f"""
+        <div style="font-family:sans-serif;display:flex;flex-wrap:wrap;align-items:center;gap:8px;background:#0f172a;padding:10px;border-radius:12px;border:1px solid {accent};color:#fff;">
+          <button id="btnStart" style="padding:7px 14px;border:none;border-radius:9px;background:#16a34a;color:#fff;font-weight:600;cursor:pointer;">🎙️ Start Recording</button>
+          <button id="btnStopRec" style="padding:7px 14px;border:none;border-radius:9px;background:#dc2626;color:#fff;font-weight:600;cursor:pointer;" disabled>⏹ Stop</button>
+          <button id="btnCancel" style="padding:7px 14px;border:1px solid #64748b;border-radius:9px;background:transparent;color:#fff;cursor:pointer;">✖ Cancel</button>
+          <span id="recStatus" style="font-size:12px;color:#cbd5e1;margin-left:4px;">Ready (Hindi / English / Hinglish)</span>
+        </div>
+        <script>
+          const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+          const btnStart = document.getElementById('btnStart');
+          const btnStop = document.getElementById('btnStopRec');
+          const btnCancel = document.getElementById('btnCancel');
+          const status = document.getElementById('recStatus');
+          let rec = null;
+          let finalTranscript = '';
+          let cancelled = false;
 
-        with st.form("editable_chat_form", clear_on_submit=False):
+          function pushToStreamlitBox(textVal) {{
+            const areas = window.parent.document.querySelectorAll('textarea');
+            for (const ta of areas) {{
+              if (ta.placeholder && ta.placeholder.includes('Yahan bol kar ya type karke')) {{
+                const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+                nativeSetter.call(ta, textVal);
+                ta.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                ta.focus();
+                break;
+              }}
+            }}
+          }}
+
+          if (!SpeechRec) {{
+            status.textContent = '⚠️ Speech Recognition is browser mein supported nahi hai (Chrome/Edge use karein).';
+            btnStart.disabled = true;
+          }} else {{
+            rec = new SpeechRec();
+            rec.lang = {json.dumps(stt_lang)};
+            rec.continuous = true;
+            rec.interimResults = true;
+
+            rec.onstart = () => {{
+              cancelled = false;
+              btnStart.disabled = true;
+              btnStop.disabled = false;
+              status.textContent = '🔴 Listening... Hindi ya English mein bolein';
+              status.style.color = '#f87171';
+            }};
+
+            rec.onresult = (event) => {{
+              if (cancelled) return;
+              let interim = '';
+              for (let i = event.resultIndex; i < event.results.length; ++i) {{
+                if (event.results[i].isFinal) {{
+                  finalTranscript += event.results[i][0].transcript + ' ';
+                }} else {{
+                  interim += event.results[i][0].transcript;
+                }}
+              }}
+              pushToStreamlitBox((finalTranscript + interim).trim());
+            }};
+
+            rec.onerror = (e) => {{
+              status.textContent = '⚠️ Mic Error: ' + e.error + ' (Mic permission allow karein)';
+              status.style.color = '#fbbf24';
+              btnStart.disabled = false;
+              btnStop.disabled = true;
+            }};
+
+            rec.onend = () => {{
+              btnStart.disabled = false;
+              btnStop.disabled = true;
+              if (!cancelled) {{
+                status.textContent = '✅ Text box mein likh diya gaya hai! Edit karke Send dabayein.';
+                status.style.color = '#4ade80';
+              }}
+            }};
+
+            btnStart.onclick = () => {{
+              finalTranscript = '';
+              try {{ rec.start(); }} catch(e) {{}}
+            }};
+            btnStop.onclick = () => {{
+              try {{ rec.stop(); }} catch(e) {{}}
+            }};
+            btnCancel.onclick = () => {{
+              cancelled = true;
+              finalTranscript = '';
+              try {{ rec.stop(); }} catch(e) {{}}
+              pushToStreamlitBox('');
+              status.textContent = '✖ Recording cancelled.';
+              status.style.color = '#94a3b8';
+            }};
+          }}
+        </script>
+        """
+        components.html(stt_html, height=62)
+
+        with st.form("editable_chat_form", clear_on_submit=True):
             user_msg_box = st.text_area(
                 "Message Box (Edit text before sending)",
-                key="draft_input",
-                height=82,
+                value=st.session_state.draft_input,
+                height=78,
                 placeholder="Yahan bol kar ya type karke apna message likhein (Hindi / Hinglish / English)...",
                 label_visibility="collapsed",
             )
@@ -1013,7 +1035,7 @@ with tab_pc:
                     st.success("Typed on PC!")
 
                 st.markdown("**Sensitive Action (Requires Confirmation)**")
-                del_path = st.text_input("File path to delete (Authorized folder only)", placeholder="C:\\\\Users\\\\hp\\\\Desktop\\\\test.txt")
+                del_path = st.text_input("File path to delete (Authorized folder only)", placeholder="C:\\Users\\hp\\Desktop\\test.txt")
                 if st.button("🗑️ Request File Delete", use_container_width=True) and del_path.strip():
                     st.session_state.pending_confirm_cmd = {"action": "delete_file", "path": del_path.strip()}
 
@@ -1095,12 +1117,4 @@ with tab_settings:
         st.success("Settings saved securely!")
 
     st.markdown("</div>", unsafe_allow_html=True)
-'''
 
-ast.parse(app_code)
-
-output_path = os.path.join("generated", "app.py")
-with open(output_path, "w", encoding="utf-8") as f:
-    f.write(app_code)
-
-print("Successfully generated and syntax-verified:", output_path, os.path.getsize(output_path))
